@@ -1,0 +1,1244 @@
+---
+title: "APH318 Final Project: TRIPOD+AI Compliant Machine Learning Analysis for Type 2 Diabetes"
+author: "Shengyao Ma (2256765)"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+# ==============================================================================
+# GLOBAL CHUNK OPTIONS: Hide all code/messages in compiled HTML for clean report
+# ==============================================================================
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  dpi = 300
+)
+
+set.seed(2026)
+
+required_pkgs <- c(
+  "data.table", "dplyr", "tidyr", "stringr", "forcats", "purrr",
+  "rsample", "glmnet", "ranger", "xgboost", "nnet",
+  "pROC", "ggplot2", "patchwork", "knitr", "scales"
+)
+
+missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_pkgs) > 0) {
+  stop(
+    "Missing required packages: ", paste(missing_pkgs, collapse = ", "),
+    "\nInstall with:\ninstall.packages(c(",
+    paste0('"', missing_pkgs, '"', collapse = ", "), "))"
+  )
+}
+
+invisible(lapply(required_pkgs, library, character.only = TRUE))
+
+dir.create("outputs", showWarnings = FALSE)
+dir.create("outputs/figures", showWarnings = FALSE)
+dir.create("outputs/tables", showWarnings = FALSE)
+
+# ==============================================================================
+# NATURE-FIGURE PUBLICATION THEME & COLORBLIND-SAFE PALETTE (NPG / Okabe-Ito)
+# ==============================================================================
+theme_nature <- function(base_size = 8, base_family = "sans") {
+  theme_classic(base_size = base_size, base_family = base_family) +
+    theme(
+      axis.line = element_line(linewidth = 0.35, colour = "black"),
+      axis.ticks = element_line(linewidth = 0.35, colour = "black"),
+      axis.text = element_text(colour = "black", size = base_size - 0.5),
+      axis.title = element_text(colour = "black", size = base_size, face = "bold"),
+      legend.title = element_blank(),
+      legend.text = element_text(size = base_size - 0.5),
+      legend.key.size = unit(0.4, "cm"),
+      legend.background = element_blank(),
+      strip.background = element_blank(),
+      strip.text = element_text(size = base_size, face = "bold"),
+      plot.title = element_text(size = base_size + 0.8, face = "bold", hjust = 0),
+      plot.tag = element_text(size = base_size + 2, face = "bold"),
+      panel.grid = element_blank()
+    )
+}
+theme_set(theme_nature())
+
+pal_models <- c(
+  "Logistic Regression" = "#3C5488",
+  "Elastic Net"         = "#00A087",
+  "Random Forest"       = "#E64B35",
+  "XGBoost"             = "#F39B7F",
+  "MLP"                 = "#8491B4"
+)
+
+pal_imbalance <- c(
+  "Original (Uncorrected)"     = "#3C5488",
+  "Downsampled (RUS)"          = "#E64B35",
+  "Downsampled + Recalibrated" = "#00A087"
+)
+
+# Clean publication-ready feature label mapping
+clean_feature_label <- function(x) {
+  recode(
+    x,
+    "age_num"              = "Age (per 10-year group)",
+    "genderMale"           = "Sex: Male (vs. Female)",
+    "raceAfrican American" = "Race: African American",
+    "raceAsian"            = "Race: Asian",
+    "raceHispanic"         = "Race: Hispanic",
+    "raceOther"            = "Race: Other",
+    "raceMissing"          = "Race: Missing/Unknown",
+    "alcohol"              = "Alcohol disorder",
+    "blood_pressure"       = "Hypertension",
+    "cholesterol"          = "Cholesterol disorder",
+    "heart_disease"        = "Heart disease",
+    "obesity"              = "Obesity",
+    "pregnancy"            = "Pregnancy-related condition",
+    "uric_acid"            = "Uric acid disorder",
+    "blurred_vision"       = "Blurred vision",
+    .default = x
+  )
+}
+
+save_pub_fig <- function(plot_obj, filename_base, width_mm = 183, height_mm = 110, dpi = 600) {
+  w_in <- width_mm / 25.4
+  h_in <- height_mm / 25.4
+  ggsave(paste0("outputs/figures/", filename_base, ".png"), plot = plot_obj,
+         width = w_in, height = h_in, units = "in", dpi = dpi, bg = "white")
+  tryCatch({
+    ggsave(paste0("outputs/figures/", filename_base, ".pdf"), plot = plot_obj,
+           width = w_in, height = h_in, units = "in", device = cairo_pdf)
+  }, error = function(e) {
+    ggsave(paste0("outputs/figures/", filename_base, ".pdf"), plot = plot_obj,
+           width = w_in, height = h_in, units = "in")
+  })
+}
+```
+
+# Task 2 (Data): Cohort Construction, Feature Engineering & Baseline Summary
+
+```{r data-preprocessing, include=FALSE}
+data_path <- "diabetic_data.csv"
+
+cols_needed <- c(
+  "encounter_id", "patient_nbr", "race", "gender", "age",
+  "diag_1", "diag_2", "diag_3",
+  "metformin", "glimepiride", "glipizide"
+)
+
+raw_dt <- data.table::fread(
+  data_path,
+  select = cols_needed,
+  na.strings = c("", "NA", "NULL", "?")
+)
+n_raw_encounters <- nrow(raw_dt)
+
+# Step 1: Patient-level deduplication (first encounter per patient_nbr; Strack et al., 2014)
+data.table::setorder(raw_dt, patient_nbr, encounter_id)
+dedup_dt <- raw_dt[!duplicated(patient_nbr)]
+n_after_dedup <- nrow(dedup_dt)
+n_removed_dup <- n_raw_encounters - n_after_dedup
+
+# Step 2: Missingness summary before exclusion
+missing_summary <- tibble(
+  Variable = c("race", "gender", "age", "diag_1", "diag_2", "diag_3",
+               "metformin", "glimepiride", "glipizide"),
+  N_Missing = c(
+    sum(is.na(dedup_dt$race)),
+    sum(is.na(dedup_dt$gender) | tolower(trimws(dedup_dt$gender)) == "unknown/invalid"),
+    sum(is.na(dedup_dt$age)),
+    sum(is.na(dedup_dt$diag_1)),
+    sum(is.na(dedup_dt$diag_2)),
+    sum(is.na(dedup_dt$diag_3)),
+    sum(is.na(dedup_dt$metformin)),
+    sum(is.na(dedup_dt$glimepiride)),
+    sum(is.na(dedup_dt$glipizide))
+  )
+) %>%
+  mutate(Pct_Missing = round(100 * N_Missing / n_after_dedup, 2))
+
+# Step 3: Exclude invalid gender, missing age, or all three diagnoses missing
+clean_df <- as_tibble(dedup_dt) %>%
+  mutate(
+    gender_clean = trimws(as.character(gender)),
+    race_clean   = trimws(as.character(race)),
+    age_clean    = trimws(as.character(age)),
+    diag_1       = trimws(as.character(diag_1)),
+    diag_2       = trimws(as.character(diag_2)),
+    diag_3       = trimws(as.character(diag_3))
+  )
+
+is_bad_gender  <- is.na(clean_df$gender_clean) | tolower(clean_df$gender_clean) == "unknown/invalid"
+is_bad_age     <- is.na(clean_df$age_clean)
+is_all_diag_na <- is.na(clean_df$diag_1) & is.na(clean_df$diag_2) & is.na(clean_df$diag_3)
+
+n_excl_gender <- sum(is_bad_gender)
+n_excl_age    <- sum(!is_bad_gender & is_bad_age)
+n_excl_diag   <- sum(!is_bad_gender & !is_bad_age & is_all_diag_na)
+
+clean_df <- clean_df[!(is_bad_gender | is_bad_age | is_all_diag_na), ]
+n_final <- nrow(clean_df)
+
+match_any_diag <- function(d1, d2, d3, pattern) {
+  m1 <- !is.na(d1) & str_detect(d1, pattern)
+  m2 <- !is.na(d2) & str_detect(d2, pattern)
+  m3 <- !is.na(d3) & str_detect(d3, pattern)
+  as.integer(m1 | m2 | m3)
+}
+
+med_prescribed <- function(x) {
+  !is.na(x) & tolower(trimws(as.character(x))) != "no"
+}
+
+# Step 4: Construct the 12 APH318 Data Dictionary variables
+analytic_df <- clean_df %>%
+  mutate(
+    race = case_when(
+      is.na(race_clean) ~ "Missing",
+      str_detect(tolower(race_clean), "caucasian") ~ "Caucasian",
+      str_detect(tolower(race_clean), "african")   ~ "African American",
+      str_detect(tolower(race_clean), "asian")     ~ "Asian",
+      str_detect(tolower(race_clean), "hispanic")  ~ "Hispanic",
+      TRUE ~ "Other"
+    ),
+    race = factor(race, levels = c("Caucasian", "African American", "Hispanic", "Asian", "Other", "Missing")),
+
+    gender = factor(
+      if_else(tolower(gender_clean) == "male", "Male", "Female"),
+      levels = c("Female", "Male")
+    ),
+
+    age_num = match(
+      age_clean,
+      c("[0-10)", "[10-20)", "[20-30)", "[30-40)", "[40-50)",
+        "[50-60)", "[60-70)", "[70-80)", "[80-90)", "[90-100)")
+    ) - 1L,
+    age_group = factor(
+      case_when(
+        age_num <= 3 ~ "<40",
+        age_num <= 5 ~ "40-59",
+        age_num <= 7 ~ "60-79",
+        TRUE         ~ ">=80"
+      ),
+      levels = c("<40", "40-59", "60-79", ">=80")
+    ),
+
+    alcohol        = match_any_diag(diag_1, diag_2, diag_3, "^(303(\\.|$)|305\\.0|571\\.[0-3])"),
+    blood_pressure = match_any_diag(diag_1, diag_2, diag_3, "^(40[1-5]|642)(\\.|$)"),
+    cholesterol    = match_any_diag(diag_1, diag_2, diag_3, "^272(\\.|$)"),
+    heart_disease  = match_any_diag(diag_1, diag_2, diag_3, "^(41[0-4]|428)(\\.|$)"),
+    obesity        = match_any_diag(diag_1, diag_2, diag_3, "^278(\\.|$)"),
+    pregnancy      = match_any_diag(diag_1, diag_2, diag_3, "^(63[0-9]|64[0-9])(\\.|$)"),
+    uric_acid      = match_any_diag(diag_1, diag_2, diag_3, "^(274(\\.|$)|790\\.6)"),
+    blurred_vision = match_any_diag(diag_1, diag_2, diag_3, "^368(\\.|$)"),
+
+    t2dm_rule1       = match_any_diag(diag_1, diag_2, diag_3, "^250\\.[0-9][02]$") == 1L,
+    t2dm_diag_unspec = match_any_diag(diag_1, diag_2, diag_3, "^250(\\.[0-9])?$") == 1L,
+    any_t2dm_med     = med_prescribed(metformin) | med_prescribed(glimepiride) | med_prescribed(glipizide),
+    diabetes2        = as.integer(t2dm_rule1 | (t2dm_diag_unspec & any_t2dm_med))
+  ) %>%
+  select(
+    patient_nbr, race, gender, age_num, age_group,
+    alcohol, blood_pressure, cholesterol, heart_disease,
+    obesity, pregnancy, uric_acid, blurred_vision, diabetes2
+  )
+
+flow_summary <- tibble(
+  Step = c(
+    "1. Raw inpatient diabetic encounters (UCI 1999-2008)",
+    "2. Excluded: repeat encounters for same patient_nbr",
+    "3. Unique patients (first encounter retained)",
+    "4. Excluded: unknown/invalid gender",
+    "5. Excluded: missing age",
+    "6. Excluded: all three diagnosis codes missing",
+    "7. Final analytic cohort",
+    "   - Type 2 Diabetes (diabetes2 = 1)",
+    "   - Non-T2DM Diabetic Cohort (diabetes2 = 0)"
+  ),
+  Count = c(
+    n_raw_encounters, n_removed_dup, n_after_dedup,
+    n_excl_gender, n_excl_age, n_excl_diag,
+    n_final, sum(analytic_df$diabetes2 == 1), sum(analytic_df$diabetes2 == 0)
+  )
+) %>%
+  mutate(Pct = round(100 * Count / n_raw_encounters, 2))
+
+write.csv(flow_summary, "outputs/tables/table0_participant_flow.csv", row.names = FALSE)
+```
+
+```{r show-flow-and-table1}
+knitr::kable(flow_summary, caption = "Table 0. Participant Flow (TRIPOD+AI Item 20a)")
+
+make_cat_rows <- function(df, var_name, label) {
+  tab <- table(df[[var_name]], df$diabetes2)
+  pval <- suppressWarnings(chisq.test(tab)$p.value)
+  levels_v <- rownames(tab)
+  n_tot <- nrow(df)
+  n_0 <- sum(df$diabetes2 == 0)
+  n_1 <- sum(df$diabetes2 == 1)
+
+  tibble(
+    Characteristic = paste0(label, ": ", levels_v),
+    Overall = sprintf("%d (%.1f%%)", rowSums(tab), 100 * rowSums(tab) / n_tot),
+    Non_T2DM = sprintf("%d (%.1f%%)", tab[, "0"], 100 * tab[, "0"] / n_0),
+    T2DM = sprintf("%d (%.1f%%)", tab[, "1"], 100 * tab[, "1"] / n_1),
+    P_value = c(ifelse(pval < 0.001, "<0.001", sprintf("%.3f", pval)), rep("", length(levels_v) - 1))
+  )
+}
+
+make_bin_row <- function(df, var_name, label) {
+  tab <- table(factor(df[[var_name]], levels = c(0, 1)), df$diabetes2)
+  pval <- suppressWarnings(chisq.test(tab)$p.value)
+  n_0 <- sum(df$diabetes2 == 0)
+  n_1 <- sum(df$diabetes2 == 1)
+  tibble(
+    Characteristic = paste0(label, " (Yes)"),
+    Overall = sprintf("%d (%.1f%%)", sum(df[[var_name]] == 1), 100 * mean(df[[var_name]] == 1)),
+    Non_T2DM = sprintf("%d (%.1f%%)", tab["1", "0"], 100 * tab["1", "0"] / n_0),
+    T2DM = sprintf("%d (%.1f%%)", tab["1", "1"], 100 * tab["1", "1"] / n_1),
+    P_value = ifelse(pval < 0.001, "<0.001", sprintf("%.3f", pval))
+  )
+}
+
+age_pval <- wilcox.test(age_num ~ diabetes2, data = analytic_df)$p.value
+age_row <- tibble(
+  Characteristic = "Age ordinal score (0-9), mean (SD)",
+  Overall = sprintf("%.2f (%.2f)", mean(analytic_df$age_num), sd(analytic_df$age_num)),
+  Non_T2DM = sprintf("%.2f (%.2f)", mean(analytic_df$age_num[analytic_df$diabetes2 == 0]),
+                     sd(analytic_df$age_num[analytic_df$diabetes2 == 0])),
+  T2DM = sprintf("%.2f (%.2f)", mean(analytic_df$age_num[analytic_df$diabetes2 == 1]),
+                 sd(analytic_df$age_num[analytic_df$diabetes2 == 1])),
+  P_value = ifelse(age_pval < 0.001, "<0.001", sprintf("%.3f", age_pval))
+)
+
+bin_labels <- c(
+  alcohol = "Alcohol disorder",
+  blood_pressure = "Hypertension",
+  cholesterol = "Cholesterol disorder",
+  heart_disease = "Heart disease",
+  obesity = "Obesity",
+  pregnancy = "Pregnancy-related condition",
+  uric_acid = "Uric acid disorder",
+  blurred_vision = "Blurred vision"
+)
+
+table1 <- bind_rows(
+  age_row,
+  make_cat_rows(analytic_df, "age_group", "Age group"),
+  make_cat_rows(analytic_df, "gender", "Gender"),
+  make_cat_rows(analytic_df, "race", "Race"),
+  map2_dfr(names(bin_labels), bin_labels, ~ make_bin_row(analytic_df, .x, .y))
+)
+
+write.csv(table1, "outputs/tables/table1_baseline.csv", row.names = FALSE)
+knitr::kable(table1, caption = "Table 1. Baseline Characteristics Stratified by Type 2 Diabetes Status")
+```
+
+# Task 3 (Methods): Leakage-Free Validation Split & Five-Model Training
+
+```{r split-and-helpers, include=FALSE}
+set.seed(2026)
+split_obj <- rsample::initial_split(analytic_df, prop = 0.80, strata = diabetes2)
+train_df  <- rsample::training(split_obj)
+test_df   <- rsample::testing(split_obj)
+
+split_summary <- tibble(
+  Dataset = c("Training / Development (80%)", "Hold-out Evaluation / Test (20%)"),
+  N_Patients = c(nrow(train_df), nrow(test_df)),
+  N_Events_T2DM = c(sum(train_df$diabetes2 == 1), sum(test_df$diabetes2 == 1)),
+  Prevalence_Pct = round(100 * c(mean(train_df$diabetes2 == 1), mean(test_df$diabetes2 == 1)), 2)
+)
+
+set.seed(2026)
+cv_splits <- rsample::vfold_cv(train_df, v = 5, strata = diabetes2)
+fold_id <- integer(nrow(train_df))
+for (k in seq_len(5)) {
+  fold_id[setdiff(seq_len(nrow(train_df)), cv_splits$splits[[k]]$in_id)] <- k
+}
+
+pred_formula <- diabetes2 ~ race + gender + age_num + alcohol + blood_pressure +
+  cholesterol + heart_disease + obesity + pregnancy + uric_acid + blurred_vision
+
+make_x_matrix <- function(df) {
+  model.matrix(pred_formula, data = df)[, -1, drop = FALSE]
+}
+
+safe_logit <- function(p) {
+  p <- pmin(pmax(p, 1e-6), 1 - 1e-6)
+  log(p / (1 - p))
+}
+
+calc_auprc <- function(y_true, p_pred) {
+  ord <- order(p_pred, decreasing = TRUE)
+  y_ord <- y_true[ord]
+  tp <- cumsum(y_ord == 1)
+  fp <- cumsum(y_ord == 0)
+  rec <- tp / sum(y_true == 1)
+  prec <- tp / (tp + fp)
+  sum(diff(c(0, rec)) * prec)
+}
+
+find_youden_threshold <- function(y_true, p_pred) {
+  roc_obj <- pROC::roc(y_true, p_pred, quiet = TRUE)
+  best <- pROC::coords(roc_obj, x = "best", best.method = "youden",
+                       ret = "threshold", transpose = FALSE)
+  as.numeric(best$threshold[1])
+}
+
+evaluate_predictions <- function(y_true, p_pred, threshold, model_name) {
+  roc_obj <- pROC::roc(y_true, p_pred, quiet = TRUE)
+  ci_auc  <- as.numeric(pROC::ci.auc(roc_obj, method = "delong"))
+  auprc   <- calc_auprc(y_true, p_pred)
+  brier   <- mean((p_pred - y_true)^2)
+
+  lp <- safe_logit(p_pred)
+  cal_int <- unname(coef(glm(y_true ~ 1, offset = lp, family = binomial()))[1])
+  cal_slp <- unname(coef(glm(y_true ~ lp, family = binomial()))[2])
+
+  y_hat <- as.integer(p_pred >= threshold)
+  tp <- sum(y_hat == 1 & y_true == 1)
+  tn <- sum(y_hat == 0 & y_true == 0)
+  fp <- sum(y_hat == 1 & y_true == 0)
+  fn <- sum(y_hat == 0 & y_true == 1)
+
+  sens <- tp / (tp + fn)
+  spec <- tn / (tn + fp)
+  prec <- ifelse((tp + fp) > 0, tp / (tp + fp), NA_real_)
+  f1   <- ifelse(!is.na(prec) & (prec + sens) > 0, 2 * prec * sens / (prec + sens), NA_real_)
+  acc  <- (tp + tn) / length(y_true)
+
+  tibble(
+    Model = model_name,
+    AUROC = ci_auc[2],
+    AUROC_Low = ci_auc[1],
+    AUROC_High = ci_auc[3],
+    AUROC_95CI = sprintf("%.3f (%.3f-%.3f)", ci_auc[2], ci_auc[1], ci_auc[3]),
+    AUPRC = round(auprc, 3),
+    Brier = round(brier, 4),
+    Cal_Intercept = round(cal_int, 3),
+    Cal_Slope = round(cal_slp, 3),
+    Threshold = round(threshold, 3),
+    Sensitivity = round(sens, 3),
+    Specificity = round(spec, 3),
+    Precision = round(prec, 3),
+    F1 = round(f1, 3),
+    Accuracy = round(acc, 3)
+  )
+}
+
+compute_dca <- function(y_true, p_pred, model_name, thresholds) {
+  n <- length(y_true)
+  map_dfr(thresholds, function(t) {
+    tp <- sum(p_pred >= t & y_true == 1)
+    fp <- sum(p_pred >= t & y_true == 0)
+    nb <- (tp / n) - (fp / n) * (t / (1 - t))
+    tibble(Threshold = t, Net_Benefit = nb, Model = model_name)
+  })
+}
+```
+
+```{r train-5-models, include=FALSE, cache=TRUE}
+X_train <- make_x_matrix(train_df)
+y_train <- train_df$diabetes2
+X_test  <- make_x_matrix(test_df)
+y_test  <- test_df$diabetes2
+
+oof_preds  <- list()
+test_preds <- list()
+best_params_log <- list()
+
+# 1. Logistic Regression
+oof_lr <- numeric(nrow(train_df))
+for (k in 1:5) {
+  fit_k <- glm(pred_formula, data = train_df[fold_id != k, ], family = binomial())
+  oof_lr[fold_id == k] <- predict(fit_k, newdata = train_df[fold_id == k, ], type = "response")
+}
+fit_lr_full <- glm(pred_formula, data = train_df, family = binomial())
+oof_preds[["Logistic Regression"]]  <- oof_lr
+test_preds[["Logistic Regression"]] <- predict(fit_lr_full, newdata = test_df, type = "response")
+best_params_log[["Logistic Regression"]] <- "Standard MLE (no penalty)"
+
+lr_coef <- summary(fit_lr_full)$coefficients
+lr_ci   <- suppressMessages(confint.default(fit_lr_full))
+or_table <- tibble(
+  Raw_Predictor = rownames(lr_coef),
+  Predictor     = clean_feature_label(rownames(lr_coef)),
+  OR            = exp(lr_coef[, "Estimate"]),
+  OR_Low        = exp(lr_ci[, 1]),
+  OR_High       = exp(lr_ci[, 2]),
+  OR_95CI       = sprintf("%.2f (%.2f-%.2f)", exp(lr_coef[, "Estimate"]), exp(lr_ci[, 1]), exp(lr_ci[, 2])),
+  P_value       = ifelse(lr_coef[, "Pr(>|z|)"] < 0.001, "<0.001", sprintf("%.3f", lr_coef[, "Pr(>|z|)"]))
+) %>% filter(Raw_Predictor != "(Intercept)")
+
+# 2. Elastic Net (glmnet)
+alpha_grid <- c(0, 0.5, 1)
+enet_results <- map_dfr(alpha_grid, function(a) {
+  cv_fit <- cv.glmnet(X_train, y_train, family = "binomial", alpha = a,
+                      foldid = fold_id, type.measure = "auc", keep = TRUE)
+  tibble(alpha = a, lambda = cv_fit$lambda.min, cv_auc = max(cv_fit$cvm),
+         fit_obj = list(cv_fit))
+})
+best_enet_row <- enet_results %>% slice_max(cv_auc, n = 1, with_ties = FALSE)
+best_enet_cv  <- best_enet_row$fit_obj[[1]]
+best_lam_idx  <- which(best_enet_cv$lambda == best_enet_row$lambda)[1]
+
+oof_preds[["Elastic Net"]] <- plogis(best_enet_cv$fit.preval[, best_lam_idx])
+fit_enet_full <- glmnet(X_train, y_train, family = "binomial",
+                        alpha = best_enet_row$alpha, lambda = best_enet_row$lambda)
+test_preds[["Elastic Net"]] <- as.numeric(predict(fit_enet_full, newx = X_test, type = "response"))
+best_params_log[["Elastic Net"]] <- sprintf("alpha = %.1f, lambda = %.5f",
+                                            best_enet_row$alpha, best_enet_row$lambda)
+
+# 3. Random Forest (ranger)
+rf_grid <- expand.grid(mtry = c(2, 3, 5), min.node.size = c(20, 50))
+rf_cv_scores <- numeric(nrow(rf_grid))
+rf_oof_list  <- vector("list", nrow(rf_grid))
+
+for (g in seq_len(nrow(rf_grid))) {
+  oof_tmp <- numeric(nrow(train_df))
+  for (k in 1:5) {
+    tr_k <- train_df[fold_id != k, ] %>% mutate(diabetes2 = factor(diabetes2))
+    va_k <- train_df[fold_id == k, ]
+    rf_k <- ranger(
+      pred_formula, data = tr_k, probability = TRUE,
+      num.trees = 300,
+      mtry = rf_grid$mtry[g],
+      min.node.size = rf_grid$min.node.size[g],
+      seed = 2026 + k, num.threads = max(1, parallel::detectCores() - 1)
+    )
+    oof_tmp[fold_id == k] <- predict(rf_k, data = va_k)$predictions[, "1"]
+  }
+  rf_cv_scores[g] <- as.numeric(pROC::auc(pROC::roc(y_train, oof_tmp, quiet = TRUE)))
+  rf_oof_list[[g]] <- oof_tmp
+}
+
+best_rf_idx <- which.max(rf_cv_scores)
+oof_preds[["Random Forest"]] <- rf_oof_list[[best_rf_idx]]
+fit_rf_full <- ranger(
+  pred_formula, data = train_df %>% mutate(diabetes2 = factor(diabetes2)),
+  probability = TRUE, num.trees = 500,
+  mtry = rf_grid$mtry[best_rf_idx],
+  min.node.size = rf_grid$min.node.size[best_rf_idx],
+  seed = 2026, num.threads = max(1, parallel::detectCores() - 1)
+)
+test_preds[["Random Forest"]] <- predict(fit_rf_full, data = test_df)$predictions[, "1"]
+best_params_log[["Random Forest"]] <- sprintf(
+  "num.trees = 500, mtry = %d, min.node.size = %d",
+  rf_grid$mtry[best_rf_idx], rf_grid$min.node.size[best_rf_idx]
+)
+
+# 4. XGBoost (compatible with xgboost 1.x, 2.x, 3.x)
+xgb_grid <- expand.grid(
+  max_depth = c(3, 5, 7),
+  eta = c(0.05, 0.10),
+  min_child_weight = c(10, 30)
+)
+dtrain_all <- xgb.DMatrix(data = X_train, label = y_train)
+dtest_all  <- xgb.DMatrix(data = X_test, label = y_test)
+cv_folds_list <- lapply(1:5, function(k) which(fold_id == k))
+
+xgb_cv_scores <- numeric(nrow(xgb_grid))
+xgb_best_iter <- integer(nrow(xgb_grid))
+xgb_oof_list  <- vector("list", nrow(xgb_grid))
+
+for (g in seq_len(nrow(xgb_grid))) {
+  params_g <- list(
+    objective = "binary:logistic",
+    eval_metric = "auc",
+    max_depth = xgb_grid$max_depth[g],
+    eta = xgb_grid$eta[g],
+    min_child_weight = xgb_grid$min_child_weight[g],
+    subsample = 0.8,
+    colsample_bytree = 0.8
+  )
+  set.seed(2026)
+  cv_xgb <- xgb.cv(
+    params = params_g, data = dtrain_all, nrounds = 500,
+    folds = cv_folds_list, early_stopping_rounds = 25,
+    prediction = TRUE, verbose = 0
+  )
+
+  best_it <- cv_xgb$early_stop$best_iteration
+  if (is.null(best_it) || length(best_it) == 0) best_it <- cv_xgb$best_iteration
+  if (is.null(best_it) || length(best_it) == 0) {
+    eval_log <- as.data.frame(cv_xgb$evaluation_log)
+    auc_col <- grep("test_auc_mean", names(eval_log), value = TRUE)[1]
+    best_it <- which.max(eval_log[[auc_col]])
+  }
+  best_it <- as.integer(best_it[1])
+
+  pred_g <- cv_xgb$pred
+  if (is.null(pred_g) && !is.null(cv_xgb$cv_predict)) pred_g <- cv_xgb$cv_predict$pred
+  if (is.null(pred_g) || length(pred_g) != length(y_train)) {
+    pred_g <- numeric(length(y_train))
+    for (k in 1:5) {
+      dtr_k <- xgb.DMatrix(data = X_train[fold_id != k, , drop = FALSE], label = y_train[fold_id != k])
+      dva_k <- xgb.DMatrix(data = X_train[fold_id == k, , drop = FALSE])
+      set.seed(2026 + k)
+      m_k <- xgb.train(params = params_g, data = dtr_k, nrounds = best_it, verbose = 0)
+      pred_g[fold_id == k] <- predict(m_k, newdata = dva_k)
+    }
+  }
+
+  xgb_best_iter[g] <- best_it
+  xgb_oof_list[[g]] <- as.numeric(pred_g)
+  xgb_cv_scores[g] <- as.numeric(pROC::auc(pROC::roc(y_train, pred_g, quiet = TRUE)))
+}
+
+best_xgb_idx <- which.max(xgb_cv_scores)
+best_xgb_params <- list(
+  objective = "binary:logistic",
+  eval_metric = "auc",
+  max_depth = xgb_grid$max_depth[best_xgb_idx],
+  eta = xgb_grid$eta[best_xgb_idx],
+  min_child_weight = xgb_grid$min_child_weight[best_xgb_idx],
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+oof_preds[["XGBoost"]] <- xgb_oof_list[[best_xgb_idx]]
+set.seed(2026)
+fit_xgb_full <- xgb.train(
+  params = best_xgb_params, data = dtrain_all,
+  nrounds = xgb_best_iter[best_xgb_idx], verbose = 0
+)
+test_preds[["XGBoost"]] <- predict(fit_xgb_full, newdata = dtest_all)
+best_params_log[["XGBoost"]] <- sprintf(
+  "nrounds = %d, max_depth = %d, eta = %.2f, min_child_weight = %d",
+  xgb_best_iter[best_xgb_idx], best_xgb_params$max_depth,
+  best_xgb_params$eta, best_xgb_params$min_child_weight
+)
+
+# 5. Multilayer Perceptron (MLP via nnet; strict fold-level standardization)
+mlp_grid <- expand.grid(size = c(5, 10, 15), decay = c(0.01, 0.1))
+mlp_cv_scores <- numeric(nrow(mlp_grid))
+mlp_oof_list  <- vector("list", nrow(mlp_grid))
+
+scale_fold <- function(tr_mat, va_mat) {
+  mu <- colMeans(tr_mat)
+  sdv <- apply(tr_mat, 2, sd)
+  sdv[sdv == 0] <- 1
+  list(
+    tr = scale(tr_mat, center = mu, scale = sdv),
+    va = scale(va_mat, center = mu, scale = sdv)
+  )
+}
+
+for (g in seq_len(nrow(mlp_grid))) {
+  oof_tmp <- numeric(nrow(train_df))
+  for (k in 1:5) {
+    sc <- scale_fold(X_train[fold_id != k, , drop = FALSE],
+                     X_train[fold_id == k, , drop = FALSE])
+    set.seed(2026 + k)
+    fit_mlp_k <- nnet::nnet(
+      x = sc$tr, y = y_train[fold_id != k],
+      size = mlp_grid$size[g], decay = mlp_grid$decay[g],
+      entropy = TRUE, maxit = 300, MaxNWts = 5000, trace = FALSE
+    )
+    oof_tmp[fold_id == k] <- as.numeric(predict(fit_mlp_k, newdata = sc$va, type = "raw"))
+  }
+  mlp_cv_scores[g] <- as.numeric(pROC::auc(pROC::roc(y_train, oof_tmp, quiet = TRUE)))
+  mlp_oof_list[[g]] <- oof_tmp
+}
+
+best_mlp_idx <- which.max(mlp_cv_scores)
+oof_preds[["MLP"]] <- mlp_oof_list[[best_mlp_idx]]
+sc_full <- scale_fold(X_train, X_test)
+set.seed(2026)
+fit_mlp_full <- nnet::nnet(
+  x = sc_full$tr, y = y_train,
+  size = mlp_grid$size[best_mlp_idx], decay = mlp_grid$decay[best_mlp_idx],
+  entropy = TRUE, maxit = 300, MaxNWts = 5000, trace = FALSE
+)
+test_preds[["MLP"]] <- as.numeric(predict(fit_mlp_full, newdata = sc_full$va, type = "raw"))
+best_params_log[["MLP"]] <- sprintf(
+  "hidden_units = %d, weight_decay = %.2f (standardized inside folds)",
+  mlp_grid$size[best_mlp_idx], mlp_grid$decay[best_mlp_idx]
+)
+
+hp_table <- tibble(Model = names(best_params_log), Optimal_Hyperparameters = unlist(best_params_log))
+write.csv(or_table, "outputs/tables/table2_logistic_OR.csv", row.names = FALSE)
+```
+
+# Task 4.1 (Results): Hold-Out Model Performance, Calibration & Clinical Utility
+
+```{r show-primary-tables}
+knitr::kable(split_summary, caption = "Table S1. Sample Size and Outcome Events by Partition (TRIPOD+AI Item 21)")
+knitr::kable(hp_table, caption = "Table S2. Optimal Hyperparameters Selected via 5-Fold Stratified CV")
+
+opt_thresholds <- map_dbl(oof_preds, ~ find_youden_threshold(y_train, .x))
+perf_table <- imap_dfr(test_preds, ~ evaluate_predictions(y_test, .x, opt_thresholds[[.y]], .y))
+write.csv(perf_table, "outputs/tables/table3_model_performance.csv", row.names = FALSE)
+
+knitr::kable(
+  perf_table %>% select(Model, AUROC_95CI, AUPRC, Brier, Cal_Intercept, Cal_Slope,
+                        Threshold, Sensitivity, Specificity, F1, Accuracy),
+  caption = "Table 3. Hold-Out Test Set Performance Across Five Model Families"
+)
+
+roc_lr <- pROC::roc(y_test, test_preds[["Logistic Regression"]], quiet = TRUE)
+delong_table <- map_dfr(setdiff(names(test_preds), "Logistic Regression"), function(m) {
+  roc_m <- pROC::roc(y_test, test_preds[[m]], quiet = TRUE)
+  tst <- pROC::roc.test(roc_lr, roc_m, method = "delong")
+  tibble(
+    Comparison = paste(m, "vs. Logistic Regression"),
+    Delta_AUROC = round(as.numeric(pROC::auc(roc_m) - pROC::auc(roc_lr)), 4),
+    Z_stat = round(as.numeric(tst$statistic), 3),
+    P_value = ifelse(tst$p.value < 0.001, "<0.001", sprintf("%.4f", tst$p.value))
+  )
+})
+knitr::kable(delong_table, caption = "Table S3. Pairwise DeLong Tests Comparing AUROC Against Logistic Regression")
+```
+
+```{r fig1-performance, fig.width=7.6, fig.height=3.2}
+dir.create("outputs/figures/panels", showWarnings = FALSE)
+
+# Adaptive ranges for calibration & DCA based on observed test prevalence
+prev_test <- mean(y_test == 1)
+cal_max   <- min(1.0, max(0.45, ceiling(quantile(unlist(test_preds), 0.995) * 10) / 10 + 0.05))
+dca_xmax  <- min(0.55, max(0.35, round(prev_test * 2.5, 2)))
+dca_ymax  <- round(prev_test * 1.15, 2)
+dca_th    <- seq(0.05, dca_xmax, by = 0.005)
+
+# Panel A: ROC Curves with embedded AUROC (95% CI) annotation
+roc_plot_df <- imap_dfr(test_preds, function(p, m) {
+  r <- pROC::roc(y_test, p, quiet = TRUE)
+  tibble(FPR = 1 - r$specificities, TPR = r$sensitivities, Model = m) %>%
+    arrange(FPR, TPR) %>%
+    slice(round(seq(1, n(), length.out = min(n(), 400))))
+}) %>%
+  mutate(Model = factor(Model, levels = names(pal_models)))
+
+auc_annot <- perf_table %>%
+  mutate(Model = factor(Model, levels = names(pal_models))) %>%
+  arrange(Model) %>%
+  mutate(
+    short_name = recode(as.character(Model),
+                        "Logistic Regression" = "LR",
+                        "Elastic Net"         = "ENet",
+                        "Random Forest"       = "RF",
+                        "XGBoost"             = "XGB",
+                        "MLP"                 = "MLP"),
+    label = sprintf("%s: %s", short_name, AUROC_95CI),
+    y_pos = seq(0.28, 0.04, length.out = n())
+  )
+
+p1a <- ggplot(roc_plot_df, aes(x = FPR, y = TPR, color = Model)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey65", linewidth = 0.35) +
+  geom_line(linewidth = 0.65, alpha = 0.9) +
+  geom_text(
+    data = auc_annot, aes(x = 0.98, y = y_pos, label = label, color = Model),
+    hjust = 1, size = 2.05, fontface = "bold", show.legend = FALSE
+  ) +
+  scale_color_manual(name = NULL, values = pal_models, drop = FALSE) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(title = "Discrimination (ROC)", x = "1 - Specificity (FPR)", y = "Sensitivity (TPR)") +
+  theme(panel.grid.major = element_line(colour = "grey93", linewidth = 0.25))
+
+# Panel B: Calibration Curves (LOESS + 10-bin empirical points for XGBoost)
+cal_plot_df <- imap_dfr(test_preds, function(p, m) {
+  q <- quantile(p, probs = c(0.01, 0.99))
+  keep <- p >= q[1] & p <= q[2]
+  tibble(Pred = p[keep], Obs = y_test[keep], Model = m)
+}) %>%
+  mutate(Model = factor(Model, levels = names(pal_models)))
+
+xgb_cal_bins <- tibble(Pred = test_preds[["XGBoost"]], Obs = y_test) %>%
+  mutate(bin = ntile(Pred, 10)) %>%
+  group_by(bin) %>%
+  summarise(
+    mean_pred = mean(Pred),
+    obs_rate  = mean(Obs),
+    se        = sqrt(obs_rate * (1 - obs_rate) / n()),
+    low       = pmax(0, obs_rate - 1.96 * se),
+    high      = pmin(1, obs_rate + 1.96 * se),
+    .groups   = "drop"
+  )
+
+xgb_row <- perf_table %>% filter(Model == "XGBoost")
+cal_lbl <- sprintf("XGBoost\nInt: %.3f\nSlope: %.3f", xgb_row$Cal_Intercept, xgb_row$Cal_Slope)
+
+p1b <- ggplot(cal_plot_df, aes(x = Pred, y = Obs, color = Model)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey65", linewidth = 0.35) +
+  geom_smooth(method = "loess", se = FALSE, linewidth = 0.65, span = 0.85, show.legend = FALSE) +
+  geom_errorbar(
+    data = xgb_cal_bins, aes(x = mean_pred, ymin = low, ymax = high),
+    inherit.aes = FALSE, width = 0.008, linewidth = 0.35, colour = pal_models[["XGBoost"]]
+  ) +
+  geom_point(
+    data = xgb_cal_bins, aes(x = mean_pred, y = obs_rate),
+    inherit.aes = FALSE, size = 1.7, shape = 21, fill = pal_models[["XGBoost"]],
+    stroke = 0.4, colour = "white"
+  ) +
+  annotate("text", x = 0.02, y = cal_max * 0.95, label = cal_lbl,
+           hjust = 0, vjust = 1, size = 2.1, colour = "grey25") +
+  scale_color_manual(name = NULL, values = pal_models, drop = FALSE) +
+  coord_equal(xlim = c(0, cal_max), ylim = c(0, cal_max)) +
+  labs(title = "Calibration (LOESS & deciles)", x = "Predicted probability", y = "Observed proportion") +
+  theme(panel.grid.major = element_line(colour = "grey93", linewidth = 0.25))
+
+# Panel C: Decision Curve Analysis (DCA)
+dca_models <- imap_dfr(test_preds, ~ compute_dca(y_test, .x, .y, thresholds = dca_th)) %>%
+  mutate(Model = factor(Model, levels = names(pal_models)))
+dca_all  <- tibble(Threshold = dca_th, Net_Benefit = prev_test - (1 - prev_test) * (dca_th / (1 - dca_th)))
+dca_none <- tibble(Threshold = dca_th, Net_Benefit = 0)
+
+p1c <- ggplot(dca_models, aes(x = Threshold, y = Net_Benefit, color = Model)) +
+  geom_line(data = dca_all, aes(x = Threshold, y = Net_Benefit), inherit.aes = FALSE,
+            colour = "grey50", linetype = "dotted", linewidth = 0.5) +
+  geom_line(data = dca_none, aes(x = Threshold, y = Net_Benefit), inherit.aes = FALSE,
+            colour = "grey30", linetype = "dashed", linewidth = 0.4) +
+  geom_line(linewidth = 0.65, alpha = 0.9, show.legend = FALSE) +
+  annotate("text", x = dca_xmax * 0.98, y = 0.006, label = "Treat none",
+           hjust = 1, vjust = 0, size = 2.1, colour = "grey30") +
+  annotate("text", x = prev_test * 0.72, y = prev_test * 0.16, label = "Treat all",
+           hjust = 1, vjust = 1, size = 2.1, colour = "grey45") +
+  scale_color_manual(name = NULL, values = pal_models, drop = FALSE) +
+  coord_cartesian(xlim = c(0.05, dca_xmax), ylim = c(-0.02, dca_ymax)) +
+  labs(title = "Clinical utility (DCA)", x = "Risk threshold probability", y = "Net benefit") +
+  theme(panel.grid.major = element_line(colour = "grey93", linewidth = 0.25))
+
+fig1 <- (p1a | p1b | p1c) +
+  plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "A") &
+  theme(legend.position = "bottom")
+
+print(fig1)
+save_pub_fig(fig1, "Figure1_Model_Performance_Triad", width_mm = 183, height_mm = 82)
+
+# Export standalone panels for slides/presentations
+save_pub_fig(p1a + theme(legend.position = "bottom"),
+             "panels/Fig1A_ROC", width_mm = 115, height_mm = 105)
+save_pub_fig(p1b + geom_smooth(method = "loess", se = FALSE, linewidth = 0.65, span = 0.85) +
+               theme(legend.position = "bottom"),
+             "panels/Fig1B_Calibration", width_mm = 115, height_mm = 105)
+save_pub_fig(p1c + geom_line(linewidth = 0.65, alpha = 0.9) +
+               theme(legend.position = "bottom"),
+             "panels/Fig1C_DCA", width_mm = 120, height_mm = 100)
+```
+
+# Task 4.2 (Results): Dual Interpretability (Adjusted OR & XGBoost TreeSHAP)
+
+```{r show-interpretability, fig.width=8.6, fig.height=4.4}
+knitr::kable(
+  or_table %>% select(Predictor, OR_95CI, P_value),
+  caption = "Table 2. Multivariable Logistic Regression Adjusted Odds Ratios (Training Set)"
+)
+
+# Panel A: Publication-grade Forest Plot with right-aligned OR (95% CI) column
+or_plot_df <- or_table %>%
+  mutate(
+    Direction = case_when(
+      OR_Low > 1  ~ "Positive (OR > 1)",
+      OR_High < 1 ~ "Inverse (OR < 1)",
+      TRUE        ~ "Null (95% CI spans 1)"
+    ),
+    Predictor = fct_reorder(Predictor, OR)
+  )
+
+or_pal <- c(
+  "Positive (OR > 1)"     = "#E64B35",
+  "Inverse (OR < 1)"      = "#3C5488",
+  "Null (95% CI spans 1)" = "#7F7F7F"
+)
+
+or_lbl_x <- max(or_plot_df$OR_High, na.rm = TRUE) * 1.18
+or_x_max <- or_lbl_x * 3.8
+
+p2a <- ggplot(or_plot_df, aes(x = OR, y = Predictor, colour = Direction)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey55", linewidth = 0.35) +
+  geom_errorbarh(aes(xmin = OR_Low, xmax = OR_High), height = 0.24, linewidth = 0.5) +
+  geom_point(size = 1.9) +
+  geom_text(aes(x = or_lbl_x, label = OR_95CI),
+            hjust = 0, size = 2.0, colour = "grey20", show.legend = FALSE) +
+  scale_colour_manual(values = or_pal) +
+  scale_x_log10(
+    breaks = c(0.25, 0.5, 1.0, 2.0),
+    limits = c(min(or_plot_df$OR_Low) * 0.88, or_x_max)
+  ) +
+  labs(
+    title = "Logistic Regression (Adjusted OR)",
+    subtitle = "Right margin: OR (95% CI)",
+    x = "Adjusted Odds Ratio (95% CI, log scale)",
+    y = NULL
+  ) +
+  theme(
+    plot.subtitle = element_text(size = 6.8, colour = "grey40", hjust = 0),
+    legend.position = "bottom",
+    legend.text = element_text(size = 6.5),
+    panel.grid.major.x = element_line(colour = "grey93", linewidth = 0.25),
+    plot.margin = margin(5.5, 14, 5.5, 5.5)
+  )
+
+# Panel B: XGBoost TreeSHAP Beeswarm Summary Plot (rebuild fresh booster to avoid cache pointer expiry)
+set.seed(2026)
+fit_xgb_shap <- xgb.train(
+  params = best_xgb_params,
+  data = xgb.DMatrix(data = X_train, label = y_train),
+  nrounds = xgb_best_iter[best_xgb_idx],
+  verbose = 0
+)
+dtest_fresh <- xgb.DMatrix(data = X_test)
+shap_mat <- tryCatch(
+  predict(fit_xgb_shap, newdata = dtest_fresh, predcontrib = TRUE),
+  error = function(e) predict(fit_xgb_shap, newdata = dtest_fresh, type = "contrib")
+)
+shap_mat <- shap_mat[, !(colnames(shap_mat) %in% c("BIAS", "(Intercept)")), drop = FALSE]
+common_cols <- intersect(colnames(shap_mat), colnames(X_test))
+shap_mat <- shap_mat[, common_cols, drop = FALSE]
+
+shap_imp <- tibble(
+  RawFeature  = common_cols,
+  Feature     = clean_feature_label(common_cols),
+  MeanAbsSHAP = colMeans(abs(shap_mat))
+) %>%
+  arrange(desc(MeanAbsSHAP))
+
+# Subsample up to 2,500 test rows for crisp beeswarm rendering
+set.seed(2026)
+idx_bee <- sample(seq_len(nrow(shap_mat)), size = min(2500L, nrow(shap_mat)))
+
+scale01 <- function(v) {
+  r <- range(v, na.rm = TRUE)
+  if (diff(r) == 0) rep(0.5, length(v)) else (v - r[1]) / diff(r)
+}
+
+x_scaled <- apply(X_test[idx_bee, common_cols, drop = FALSE], 2, scale01)
+
+bee_df <- as_tibble(shap_mat[idx_bee, , drop = FALSE]) %>%
+  mutate(.row = row_number()) %>%
+  pivot_longer(-.row, names_to = "RawFeature", values_to = "SHAP") %>%
+  left_join(
+    as_tibble(x_scaled) %>%
+      mutate(.row = row_number()) %>%
+      pivot_longer(-.row, names_to = "RawFeature", values_to = "FeatureVal"),
+    by = c(".row", "RawFeature")
+  ) %>%
+  left_join(shap_imp, by = "RawFeature") %>%
+  mutate(Feature = factor(Feature, levels = rev(shap_imp$Feature)))
+
+# Place Mean |SHAP| strictly outside all plotted points to prevent overlap
+shap_min   <- min(bee_df$SHAP, na.rm = TRUE)
+shap_max   <- max(bee_df$SHAP, na.rm = TRUE)
+shap_span  <- shap_max - shap_min
+shap_lbl_x <- shap_max + 0.06 * shap_span
+
+p2b <- ggplot(bee_df, aes(x = SHAP, y = Feature, colour = FeatureVal)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey55", linewidth = 0.35) +
+  geom_point(
+    position = position_jitter(width = 0, height = 0.22, seed = 2026),
+    size = 0.45, alpha = 0.48
+  ) +
+  geom_text(
+    data = shap_imp %>% mutate(Feature = factor(Feature, levels = rev(shap_imp$Feature))),
+    aes(x = shap_lbl_x, y = Feature, label = sprintf("%.3f", MeanAbsSHAP)),
+    inherit.aes = FALSE, hjust = 0, size = 2.0, colour = "grey25"
+  ) +
+  scale_colour_gradientn(
+    colours = c("#3C5488", "#9E8FB2", "#E64B35"),
+    breaks = c(0, 1), labels = c("Low", "High"),
+    name = "Feature value",
+    guide = guide_colorbar(
+      title.position = "right",
+      title.theme = element_text(size = 7, angle = 90, hjust = 0.5, vjust = 0.5),
+      barwidth = unit(0.24, "cm"),
+      barheight = unit(3.8, "cm")
+    )
+  ) +
+  coord_cartesian(xlim = c(shap_min - 0.04 * shap_span, shap_lbl_x + 0.24 * shap_span)) +
+  labs(
+    title = "XGBoost TreeSHAP",
+    subtitle = "Right margin: mean |SHAP|",
+    x = "SHAP value (impact on log-odds)",
+    y = NULL
+  ) +
+  theme(
+    plot.subtitle = element_text(size = 6.8, colour = "grey40", hjust = 0),
+    legend.position = "right",
+    panel.grid.major.x = element_line(colour = "grey93", linewidth = 0.25),
+    plot.margin = margin(5.5, 5.5, 5.5, 10)
+  )
+
+fig2 <- (p2a | p2b) +
+  plot_layout(widths = c(1.02, 1.05)) +
+  plot_annotation(tag_levels = "A")
+print(fig2)
+save_pub_fig(fig2, "Figure2_Interpretability_OR_SHAP", width_mm = 205, height_mm = 110)
+
+# Export standalone panels for slides/presentations
+save_pub_fig(p2a, "panels/Fig2A_Forest_OR", width_mm = 120, height_mm = 105)
+save_pub_fig(p2b, "panels/Fig2B_SHAP_Beeswarm", width_mm = 130, height_mm = 105)
+```
+
+# Task 4.3 (Results): Demographic Fairness & Subgroup Calibration Audit
+
+```{r fairness-and-sensitivity, fig.width=7.4, fig.height=5.0}
+audit_prob <- test_preds[["XGBoost"]]
+audit_th   <- opt_thresholds[["XGBoost"]]
+
+eval_subgroup <- function(df, group_col, group_label) {
+  df %>%
+    mutate(.prob = audit_prob, .pred = as.integer(.prob >= audit_th)) %>%
+    group_by(Subgroup = as.character(.data[[group_col]])) %>%
+    group_modify(~ {
+      y <- .x$diabetes2
+      p <- .x$.prob
+      yhat <- .x$.pred
+      n <- nrow(.x)
+      ev <- sum(y == 1)
+      if (ev >= 5 && (n - ev) >= 5) {
+        ci <- as.numeric(pROC::ci.auc(pROC::roc(y, p, quiet = TRUE), method = "delong"))
+      } else {
+        ci <- c(NA_real_, NA_real_, NA_real_)
+      }
+      sens <- ifelse(ev > 0, sum(yhat == 1 & y == 1) / ev, NA_real_)
+      spec <- ifelse((n - ev) > 0, sum(yhat == 0 & y == 0) / (n - ev), NA_real_)
+      tibble(
+        Domain = group_label,
+        N = n,
+        Events = ev,
+        Observed_Rate = mean(y == 1),
+        Mean_Predicted = mean(p),
+        AUROC = ci[2],
+        AUROC_Low = ci[1],
+        AUROC_High = ci[3],
+        AUROC_95CI = ifelse(is.na(ci[2]), "NA", sprintf("%.3f (%.3f-%.3f)", ci[2], ci[1], ci[3])),
+        Sensitivity = round(sens, 3),
+        Specificity = round(spec, 3)
+      )
+    }) %>%
+    ungroup()
+}
+
+subgroup_order <- c(
+  "<40", "40-59", "60-79", ">=80",
+  "Female", "Male",
+  "Caucasian", "African American", "Hispanic", "Asian", "Other", "Missing"
+)
+
+fairness_df <- bind_rows(
+  eval_subgroup(test_df, "age_group", "Age Group"),
+  eval_subgroup(test_df, "gender", "Gender"),
+  eval_subgroup(test_df, "race", "Race")
+) %>%
+  mutate(
+    Domain   = factor(Domain, levels = c("Age Group", "Gender", "Race")),
+    Subgroup = factor(Subgroup, levels = subgroup_order)
+  ) %>%
+  arrange(Domain, Subgroup) %>%
+  mutate(
+    Subgroup_Short = recode(as.character(Subgroup), "African American" = "African Am."),
+    Subgroup_N = factor(
+      sprintf("%s\n(n=%s)", Subgroup_Short, scales::comma(N)),
+      levels = sprintf("%s\n(n=%s)", Subgroup_Short, scales::comma(N))
+    )
+  )
+
+write.csv(fairness_df %>% select(-Subgroup_Short, -Subgroup_N),
+          "outputs/tables/table5_fairness_audit.csv", row.names = FALSE)
+knitr::kable(
+  fairness_df %>%
+    select(Domain, Subgroup, N, Events, Observed_Rate, Mean_Predicted, AUROC_95CI, Sensitivity, Specificity) %>%
+    mutate(Observed_Rate = round(Observed_Rate, 3), Mean_Predicted = round(Mean_Predicted, 3)),
+  caption = "Table 5. Subgroup Fairness and Calibration Audit (XGBoost, Hold-Out Test Set)"
+)
+
+# Panel A: Observed vs. Mean Predicted T2DM Rate
+fair_cal_long <- fairness_df %>%
+  select(Domain, Subgroup_N, Observed_Rate, Mean_Predicted) %>%
+  pivot_longer(cols = c(Observed_Rate, Mean_Predicted),
+               names_to = "Metric", values_to = "Proportion") %>%
+  mutate(Metric = recode(Metric,
+                         Observed_Rate = "Observed prevalence",
+                         Mean_Predicted = "Mean predicted probability"))
+
+y_max_3a <- min(1.0, max(fair_cal_long$Proportion, na.rm = TRUE) * 1.32)
+
+p3a <- ggplot(fair_cal_long, aes(x = Subgroup_N, y = Proportion, fill = Metric)) +
+  geom_hline(yintercept = prev_test, linetype = "dotted", colour = "grey55", linewidth = 0.35) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.64) +
+  facet_wrap(~ Domain, scales = "free_x", nrow = 1) +
+  scale_fill_manual(values = c("Observed prevalence" = "#3C5488",
+                               "Mean predicted probability" = "#8491B4")) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1),
+                     limits = c(0, y_max_3a), expand = expansion(mult = c(0, 0.02))) +
+  labs(title = "Subgroup calibration (Observed vs. Mean predicted)", x = NULL, y = "Proportion") +
+  theme(
+    axis.text.x = element_text(angle = 30, hjust = 1, size = 6.3),
+    legend.position = "bottom",
+    panel.grid.major.y = element_line(colour = "grey93", linewidth = 0.25)
+  )
+
+# Panel B: Subgroup AUROC with 95% CI and shaded overall 95% CI band
+overall_row <- perf_table %>% filter(Model == "XGBoost")
+p3b <- ggplot(fairness_df %>% filter(!is.na(AUROC)), aes(x = Subgroup_N, y = AUROC)) +
+  annotate("rect", xmin = -Inf, xmax = Inf,
+           ymin = overall_row$AUROC_Low, ymax = overall_row$AUROC_High,
+           fill = "#E64B35", alpha = 0.10) +
+  geom_hline(yintercept = overall_row$AUROC, linetype = "dashed", colour = "#E64B35", linewidth = 0.4) +
+  geom_errorbar(aes(ymin = AUROC_Low, ymax = AUROC_High), width = 0.18, linewidth = 0.45, colour = "#00A087") +
+  geom_point(size = 2.0, colour = "#00A087") +
+  geom_text(aes(y = AUROC_High + 0.02, label = sprintf("%.2f", AUROC)),
+            size = 2.0, colour = "grey25") +
+  facet_wrap(~ Domain, scales = "free_x", nrow = 1) +
+  coord_cartesian(ylim = c(0.45, 0.92)) +
+  labs(title = "Subgroup discrimination (AUROC with 95% CI; band = overall 95% CI)", x = NULL, y = "AUROC") +
+  theme(
+    axis.text.x = element_text(angle = 30, hjust = 1, size = 6.3),
+    panel.grid.major.y = element_line(colour = "grey93", linewidth = 0.25)
+  )
+
+fig3 <- (p3a / p3b) + plot_annotation(tag_levels = "A")
+print(fig3)
+save_pub_fig(fig3, "Figure3_Fairness_Subgroup_Audit", width_mm = 183, height_mm = 132)
+
+# Export standalone panels for slides/presentations
+save_pub_fig(p3a, "panels/Fig3A_Subgroup_Calibration", width_mm = 170, height_mm = 80)
+save_pub_fig(p3b, "panels/Fig3B_Subgroup_AUROC", width_mm = 170, height_mm = 75)
+```
+
+# Task 4.4 (Results): Sensitivity Analyses (Imbalance Recalibration & Missing Race)
+
+```{r imbalance-sensitivity, include=FALSE, cache=TRUE}
+downsample_1to1 <- function(X_mat, y_vec, seed = 2026) {
+  set.seed(seed)
+  idx1 <- which(y_vec == 1)
+  idx0 <- which(y_vec == 0)
+  n_min <- min(length(idx1), length(idx0))
+  keep <- c(sample(idx1, n_min), sample(idx0, n_min))
+  list(X = X_mat[keep, , drop = FALSE], y = y_vec[keep])
+}
+
+oof_rus <- numeric(nrow(train_df))
+for (k in 1:5) {
+  ds_k <- downsample_1to1(X_train[fold_id != k, , drop = FALSE], y_train[fold_id != k], seed = 2026 + k)
+  dtr_k <- xgb.DMatrix(data = ds_k$X, label = ds_k$y)
+  dva_k <- xgb.DMatrix(data = X_train[fold_id == k, , drop = FALSE])
+  set.seed(2026 + k)
+  m_k <- xgb.train(params = best_xgb_params, data = dtr_k,
+                   nrounds = xgb_best_iter[best_xgb_idx], verbose = 0)
+  oof_rus[fold_id == k] <- predict(m_k, newdata = dva_k)
+}
+
+ds_full <- downsample_1to1(X_train, y_train, seed = 2026)
+set.seed(2026)
+fit_xgb_rus <- xgb.train(
+  params = best_xgb_params,
+  data = xgb.DMatrix(data = ds_full$X, label = ds_full$y),
+  nrounds = xgb_best_iter[best_xgb_idx], verbose = 0
+)
+test_pred_rus <- predict(fit_xgb_rus, newdata = dtest_all)
+
+# Logistic recalibration fitted STRICTLY on training OOF logits
+recal_fit <- glm(y_train ~ safe_logit(oof_rus), family = binomial())
+oof_rus_recal       <- as.numeric(predict(recal_fit, type = "response"))
+test_pred_rus_recal <- plogis(coef(recal_fit)[1] + coef(recal_fit)[2] * safe_logit(test_pred_rus))
+
+imb_preds <- list(
+  "Original (Uncorrected)"     = test_preds[["XGBoost"]],
+  "Downsampled (RUS)"          = test_pred_rus,
+  "Downsampled + Recalibrated" = test_pred_rus_recal
+)
+imb_oofs <- list(
+  "Original (Uncorrected)"     = oof_preds[["XGBoost"]],
+  "Downsampled (RUS)"          = oof_rus,
+  "Downsampled + Recalibrated" = oof_rus_recal
+)
+imb_th <- c(
+  "Original (Uncorrected)"     = find_youden_threshold(y_train, imb_oofs[["Original (Uncorrected)"]]),
+  "Downsampled (RUS)"          = 0.50,
+  "Downsampled + Recalibrated" = find_youden_threshold(y_train, imb_oofs[["Downsampled + Recalibrated"]])
+)
+
+imb_table <- imap_dfr(imb_preds, ~ evaluate_predictions(y_test, .x, imb_th[[.y]], .y))
+write.csv(imb_table, "outputs/tables/table4_imbalance_audit.csv", row.names = FALSE)
+```
+
+```{r show-imbalance-audit, fig.width=7.0, fig.height=3.4}
+knitr::kable(
+  imb_table %>% select(Model, AUROC_95CI, Brier, Cal_Intercept, Cal_Slope,
+                       Threshold, Sensitivity, Specificity, F1),
+  caption = "Table S4. Class Imbalance & Recalibration Sensitivity Audit (XGBoost; TRIPOD+AI Item 13)"
+)
+
+cal_imb_df <- imap_dfr(imb_preds, function(p, s) {
+  q <- quantile(p, probs = c(0.01, 0.99))
+  keep <- p >= q[1] & p <= q[2]
+  tibble(Pred = p[keep], Obs = y_test[keep], Strategy = s)
+}) %>%
+  mutate(Strategy = factor(Strategy, levels = names(pal_imbalance)))
+
+cal_imb_bins <- imap_dfr(imb_preds, function(p, s) {
+  tibble(Pred = p, Obs = y_test, Strategy = s) %>%
+    mutate(bin = ntile(Pred, 10)) %>%
+    group_by(Strategy, bin) %>%
+    summarise(mean_pred = mean(Pred), obs_rate = mean(Obs), .groups = "drop")
+}) %>%
+  mutate(Strategy = factor(Strategy, levels = names(pal_imbalance)))
+
+ps1a <- ggplot(cal_imb_df, aes(x = Pred, y = Obs, color = Strategy)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey65", linewidth = 0.35) +
+  geom_smooth(method = "loess", se = FALSE, linewidth = 0.75, span = 0.85, show.legend = FALSE) +
+  geom_point(data = cal_imb_bins, aes(x = mean_pred, y = obs_rate, color = Strategy),
+             size = 1.4, shape = 21, fill = "white", stroke = 0.65, show.legend = FALSE) +
+  scale_color_manual(name = NULL, values = pal_imbalance, drop = FALSE) +
+  coord_equal(xlim = c(0, 0.85), ylim = c(0, 0.85)) +
+  labs(title = "Calibration impact of resampling", x = "Predicted probability", y = "Observed proportion") +
+  theme(panel.grid.major = element_line(colour = "grey93", linewidth = 0.25))
+
+dca_imb_th <- seq(0.05, 0.55, by = 0.005)
+dca_imb_df <- imap_dfr(imb_preds, ~ compute_dca(y_test, .x, .y, thresholds = dca_imb_th)) %>%
+  mutate(Strategy = factor(Model, levels = names(pal_imbalance)))
+dca_all_2  <- tibble(Threshold = dca_imb_th, Net_Benefit = prev_test - (1 - prev_test) * (dca_imb_th / (1 - dca_imb_th)))
+dca_none_2 <- tibble(Threshold = dca_imb_th, Net_Benefit = 0)
+
+ps1b <- ggplot(dca_imb_df, aes(x = Threshold, y = Net_Benefit, color = Strategy)) +
+  geom_line(data = dca_all_2, aes(x = Threshold, y = Net_Benefit), inherit.aes = FALSE,
+            colour = "grey50", linetype = "dotted", linewidth = 0.5) +
+  geom_line(data = dca_none_2, aes(x = Threshold, y = Net_Benefit), inherit.aes = FALSE,
+            colour = "grey30", linetype = "dashed", linewidth = 0.4) +
+  geom_line(linewidth = 0.75) +
+  annotate("text", x = 0.54, y = 0.007, label = "Treat none",
+           hjust = 1, vjust = 0, size = 2.1, colour = "grey30") +
+  annotate("text", x = 0.17, y = -0.045, label = "Treat all",
+           hjust = 1, vjust = 1, size = 2.1, colour = "grey45") +
+  scale_color_manual(name = NULL, values = pal_imbalance, drop = FALSE) +
+  coord_cartesian(xlim = c(0.05, 0.55), ylim = c(-0.08, dca_ymax)) +
+  labs(title = "Decision curve impact (DCA)", x = "Risk threshold probability", y = "Net benefit") +
+  theme(panel.grid.major = element_line(colour = "grey93", linewidth = 0.25))
+
+fig_s1 <- (ps1a | ps1b) +
+  plot_layout(guides = "collect") +
+  plot_annotation(tag_levels = "A") &
+  theme(legend.position = "bottom")
+
+print(fig_s1)
+save_pub_fig(fig_s1, "FigureS1_Imbalance_Recalibration_Audit", width_mm = 175, height_mm = 84)
+
+# Export standalone panels for slides/presentations
+save_pub_fig(ps1a + geom_smooth(method = "loess", se = FALSE, linewidth = 0.75, span = 0.85) +
+               theme(legend.position = "bottom"),
+             "panels/FigS1A_Imbalance_Calibration", width_mm = 115, height_mm = 105)
+save_pub_fig(ps1b + theme(legend.position = "bottom"),
+             "panels/FigS1B_Imbalance_DCA", width_mm = 120, height_mm = 100)
+```
+
+```{r race-sensitivity, include=FALSE, cache=TRUE}
+cc_train <- train_df %>% filter(race != "Missing") %>% droplevels()
+cc_test  <- test_df %>% filter(race != "Missing") %>% droplevels()
+
+dtr_cc <- xgb.DMatrix(data = make_x_matrix(cc_train), label = cc_train$diabetes2)
+dte_cc <- xgb.DMatrix(data = make_x_matrix(cc_test),  label = cc_test$diabetes2)
+
+set.seed(2026)
+fit_xgb_cc <- xgb.train(params = best_xgb_params, data = dtr_cc,
+                        nrounds = xgb_best_iter[best_xgb_idx], verbose = 0)
+pred_cc <- predict(fit_xgb_cc, newdata = dte_cc)
+cc_auc <- as.numeric(pROC::ci.auc(pROC::roc(cc_test$diabetes2, pred_cc, quiet = TRUE)))
+```
+
+**Missing-race sensitivity analysis (TRIPOD+AI Item 11):** Excluding records with missing race (`Complete-case`, hold-out test $n = `r nrow(cc_test)`$) yielded an XGBoost AUROC of **`r sprintf("%.3f (95%% CI: %.3f–%.3f)", cc_auc[2], cc_auc[1], cc_auc[3])`**, confirming robustness of retaining `"Missing"` as an explicit category per Strack et al. (2014).

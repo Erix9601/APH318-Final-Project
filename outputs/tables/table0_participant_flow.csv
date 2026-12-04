@@ -1,0 +1,10 @@
+"Step","Count","Pct"
+"1. Raw inpatient diabetic encounters (UCI 1999-2008)",101766,100
+"2. Excluded: repeat encounters for same patient_nbr",30248,29.72
+"3. Unique patients (first encounter retained)",71518,70.28
+"4. Excluded: unknown/invalid gender",3,0
+"5. Excluded: missing age",0,0
+"6. Excluded: all three diagnosis codes missing",1,0
+"7. Final analytic cohort",71514,70.27
+"   - Type 2 Diabetes (diabetes2 = 1)",12052,11.84
+"   - Non-T2DM Diabetic Cohort (diabetes2 = 0)",59462,58.43

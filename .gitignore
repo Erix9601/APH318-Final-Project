@@ -1,0 +1,36 @@
+# Raw data (download from UCI repository; do not commit)
+diabetic_data.csv
+IDS_mapping.csv
+
+# Course instructions & copyrighted reference PDFs
+*.pdf
+!outputs/figures/*.pdf
+!outputs/figures/panels/*.pdf
+reference/
+
+# R Markdown cache, rendered HTML, and temporary files
+*_cache/
+*_files/
+*.html
+.Rhistory
+.RData
+.Rproj.user/
+
+# Overleaf staging & archives
+overleaf_upload/
+*.zip
+
+# LaTeX build artifacts
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.log
+*.out
+*.run.xml
+*.synctex.gz
+*.toc
+
+# OS junk
+.DS_Store
+Thumbs.db
