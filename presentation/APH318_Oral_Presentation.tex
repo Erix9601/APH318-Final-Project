@@ -243,19 +243,21 @@
 \end{frame}
 
 \begin{frame}{Model Calibration (Objective 1)}
-    \begin{columns}[c]
+    \begin{columns}[c,onlytextwidth]
         \begin{column}{0.52\textwidth}
             \centering
             \includegraphics[width=0.96\linewidth]{Fig1B_Calibration.pdf}\\[-2pt]
             \tiny Figure 2. LOESS calibration curves and XGBoost deciles.
         \end{column}
         \begin{column}{0.46\textwidth}
-            \begin{block}{How to Read This Plot}
+            \begin{block}{Calibration Findings}
                 \scriptsize
                 \begin{itemize}
-                    \item \textbf{45$^\circ$ dashed line:} perfect agreement between predicted risk and observed T2DM rate.
-                    \item \textbf{Sparse upper tail ($>0.25$):} LR and ENet LOESS curves bend downward, reflecting upper-tail overestimation where few patients lie.
-                    \item \textbf{Why decile dots \& 95\% CIs only for XGBoost?} Plotting all 5 models' deciles causes heavy overlap; overlaying XGBoost verifies its empirical accuracy (\example{Int 0.004, Slope 0.958}) while 5 LOESS curves allow clean cross-model comparison.
+                    \item \textbf{Ideal line (45$^\circ$):} All models show near-zero intercepts (0.001--0.004).
+                    \vspace{4pt}
+                    \item \textbf{Upper tail ($>0.25$):} LR and ENet bend downward in the sparse high-risk tail.
+                    \vspace{4pt}
+                    \item \textbf{XGBoost deciles (95\% CI):} Overlaid on the primary model for clarity; closely tracks the diagonal (\example{Int 0.004, Slope 0.958}).
                 \end{itemize}
             \end{block}
         \end{column}
@@ -263,7 +265,7 @@
 \end{frame}
 
 \begin{frame}{Clinical Utility and Model Selection (Objective 1)}
-    \begin{columns}[c]
+    \begin{columns}[c,onlytextwidth]
         \begin{column}{0.54\textwidth}
             \centering
             \includegraphics[width=0.98\linewidth]{Fig1C_DCA.pdf}\\[-2pt]
@@ -273,14 +275,18 @@
             \begin{block}{Decision Curve Readout}
                 \scriptsize
                 \begin{itemize}
-                    \item Evaluates Net Benefit against \textit{Treat all} and \textit{Treat none} across clinical risk thresholds.
-                    \item All models provide modest positive Net Benefit across \example{0.10--0.25} thresholds, converging to zero above 0.25.
+                    \item Compares Net Benefit vs. \textit{Treat all} and \textit{Treat none}.
+                    \item Modest positive Net Benefit across \example{0.10--0.25} thresholds; converges to zero above 0.25.
                 \end{itemize}
             \end{block}
             \vspace{4pt}
-            \begin{exampleblock}{Primary Model Selection}
+            \begin{exampleblock}{Primary Model: XGBoost}
                 \scriptsize
-                Although RF achieved slightly higher point AUROC (0.632), \textbf{XGBoost} met our pre-specified criteria: top-tier AUROC (0.631), balanced calibration slope (0.958 vs. RF 1.123), and exact TreeSHAP.
+                \begin{itemize}
+                    \item \textbf{Discrimination:} Matches RF (0.631 vs. 0.632)
+                    \item \textbf{Calibration:} Slope closer to 1 (0.958 vs. 1.123)
+                    \item \textbf{Interpretability:} Exact TreeSHAP support
+                \end{itemize}
             \end{exampleblock}
         \end{column}
     \end{columns}
@@ -340,7 +346,7 @@
 \section{5. Discussion \& Conclusion}
 
 \begin{frame}{Reasons for Inverse Comorbidity Associations}
-    \small\textit{Cross-model interpretability indicates that inverse associations for heart disease, pregnancy, and alcohol likely reflect structural EHR mechanisms rather than biological protection.}
+    \footnotesize\textit{Two structural EHR mechanisms may explain inverse associations for heart disease, pregnancy, and alcohol.}
     \vspace{6pt}
 
     \begin{columns}[T]
@@ -438,21 +444,25 @@
 
 \begin{frame}[noframenumbering]{Backup S1: Class Imbalance \& Recalibration Audit}
     \centering
-    \includegraphics[width=0.90\linewidth]{FigureS1_Imbalance_Recalibration_Audit.pdf}\\[-2pt]
+    \includegraphics[width=0.80\linewidth]{FigureS1_Imbalance_Recalibration_Audit.pdf}\\[-2pt]
     \tiny Figure S1. Calibration and DCA impact of 1:1 random undersampling (RUS) and OOF logistic recalibration (XGBoost).
-    \vspace{2pt}
-    \begin{table}
-        \centering\scriptsize
-        \begin{tabular}{lccccccc}
-            \toprule
-            Strategy & AUROC & Brier & Cal. Int. & Cal. Slope & Thresh. & Sens. & Spec. \\
-            \midrule
-            Original (Uncorrected) & 0.631 & 0.1359 & 0.004 & 0.958 & 0.171 & 0.606 & 0.592 \\
-            Downsampled (1:1 RUS) & 0.631 & \emph{0.2369} & \emph{$-1.594$} & 0.957 & 0.500 & 0.611 & 0.585 \\
-            RUS + OOF Recalibrated & 0.631 & 0.1359 & 0.008 & 1.014 & 0.182 & 0.594 & 0.607 \\
-            \bottomrule
-        \end{tabular}
-    \end{table}
+    \par\vspace{4pt}
+    {\raggedright\tiny Table S1. Hold-out performance across resampling and recalibration strategies ($n = 14,304$).\par}
+    \vspace{1pt}
+    \resizebox{\textwidth}{!}{%
+    \scriptsize
+    \begin{tabular}{lccccccc}
+        \toprule
+        Strategy & AUROC & Brier & Cal. Int. & Cal. Slope & Thresh. & Sens. & Spec. \\
+        \midrule
+        Original (Uncorrected) & 0.631 & 0.1359 & 0.004 & 0.958 & 0.171 & 0.606 & 0.592 \\
+        Downsampled (1:1 RUS) & 0.631 & \emph{0.2369} & \emph{$-1.594$} & 0.957 & 0.500 & 0.611 & 0.585 \\
+        RUS + OOF Recalibrated & 0.631 & 0.1359 & 0.008 & 1.014 & 0.182 & 0.594 & 0.607 \\
+        \bottomrule
+    \end{tabular}%
+    }
+    \par\vspace{2pt}
+    {\raggedright\tiny\textit{Note.} RUS = random undersampling; OOF = out-of-fold; Cal. Int. = calibration intercept; Cal. Slope = calibration slope; Thresh. = threshold; Sens. = sensitivity; Spec. = specificity.\par}
 \end{frame}
 
 \begin{frame}[noframenumbering]{Backup S2: DeLong Tests \& CV Hyperparameters}
