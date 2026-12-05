@@ -1,0 +1,488 @@
+\documentclass{libs/XJTLU_format}
+\input{libs/preamble.tex}
+
+% Minimalist text-only section divider slides (single line)
+\AtBeginSection[]{
+  \begin{frame}[plain]
+    \vfill
+    \centering
+    {\LARGE\bfseries\textcolor{navy_theme}{\insertsectionhead}\par}
+    \vspace{8pt}
+    {\textcolor{purple}{\rule{0.32\textwidth}{1.5pt}}\par}
+    \vfill
+  \end{frame}
+}
+
+% ==============================================================================
+% PRESENTATION METADATA (Aligned with Manuscript Title)
+% ==============================================================================
+\title[APH318 Final Project]{\large\textbf{Development, Calibration, Interpretability, and Fairness Audit of Machine Learning Models for Type 2 Diabetes Classification in Inpatient Electronic Health Records}}
+\subtitle{APH318 Final Project Oral Presentation}
+\author[Shengyao Ma (2256765)]{Shengyao Ma (2256765)}
+\institute[XJTLU]{
+    \normalsize{APH318: Artificial Intelligence in Healthcare}\\
+    \small{Instructor: Dr. Tenglong Li}\\
+    \small{Xi'an Jiaotong-Liverpool University}
+}
+\date{\today}
+
+\begin{document}
+
+% ==============================================================================
+% SLIDE 1: TITLE
+% ==============================================================================
+\begin{frame}[plain]
+    \maketitle
+\end{frame}
+
+% ==============================================================================
+% SECTION 1: INTRODUCTION
+% ==============================================================================
+\section{1. Introduction}
+
+\begin{frame}{Clinical Background}
+    \small\textit{Routine inpatient EHRs offer scalable phenotyping, yet incomplete coding and sparse laboratory testing hinder T2DM identification.}
+    \vspace{8pt}
+    \begin{block}{Epidemiological Burden \& Inpatient EHR Context}
+        \small
+        \begin{itemize}
+            \item \example{589 million adults (11.11\%)} lived with diabetes in 2024; projected to reach \example{853 million (12.96\%)} by 2050 \scriptsize{(IDF Atlas, Genitsaridi et al., 2026)}.
+            \vspace{4pt}
+            \item \small Type 2 diabetes mellitus (T2DM) accounts for the overwhelming majority of cases and drives substantial inpatient costs \scriptsize{(Ravaut et al., 2021)}.
+            \vspace{4pt}
+            \item \small Structured EHRs enable retrospective phenotyping, registry building, and flagging under-coded T2DM admissions \scriptsize{(Zheng et al., 2017)}.
+            \vspace{4pt}
+            \item \small However, inpatient glycemic testing is infrequent: HbA1c was measured in only \emph{18.4\%} of diabetic admissions \scriptsize{(Strack et al., 2014)}.
+        \end{itemize}
+    \end{block}
+\end{frame}
+
+\begin{frame}{Research Gap and Objectives}
+    \begin{alertblock}{Methodological Gap in Clinical ML}
+        \small
+        \begin{itemize}
+            \item Systematic review of 71 clinical ML studies \scriptsize{(Christodoulou et al., 2019)}\small: \emph{0.00} AUC gain over logistic regression (LR) in low-bias comparisons; \emph{68\%} had validation bias; \emph{79\%} omitted calibration.
+            \item Routine EHR benchmarks often overlook patient-level leakage, resampling miscalibration \scriptsize{(Van Den Goorbergh et al., 2022)}\small, and subgroup fairness \scriptsize{(Collins et al., 2024)}.
+        \end{itemize}
+    \end{alertblock}
+
+    \vspace{6pt}
+    \begin{exampleblock}{Three Progressive Objectives}
+        \small
+        \begin{enumerate}
+            \item \textbf{Objective 1 (Performance):} Benchmark 5 linear and nonlinear model families across discrimination, calibration, and clinical utility (DCA).
+            \item \textbf{Objective 2 (Interpretability):} Cross-validate feature attributions via multivariable LR odds ratios (ORs) and XGBoost TreeSHAP.
+            \item \textbf{Objective 3 (Fairness \& Robustness):} Audit demographic fairness across age, sex, and race, plus resampling and missing-race sensitivity analyses.
+        \end{enumerate}
+    \end{exampleblock}
+\end{frame}
+
+% ==============================================================================
+% SECTION 2: DATA
+% ==============================================================================
+\section{2. Data}
+
+\begin{frame}{Sample Selection and Features}
+    \small\textit{Patient-level deduplication and pre-specified ICD-9-CM phenotyping yielded 71,514 unique hospitalized diabetic patients.}
+    \vspace{6pt}
+
+    \begin{columns}[T,onlytextwidth]
+        \begin{column}{0.485\textwidth}
+            \begin{block}{Data Source \& Preprocessing}
+                \scriptsize
+                \begin{itemize}
+                    \item \textbf{Source:} UCI \textit{Diabetes 130-US Hospitals (1999--2008)}, 101,766 inpatient encounters (HIPAA de-identified).
+                    \vspace{3pt}
+                    \item \textbf{Deduplication:} Retained index encounter per unique patient ($-30,248$ repeat stays, 29.72\%) and excluded 4 invalid records $\rightarrow$ \example{$N = 71,514$} (16.85\% T2DM; 83.15\% non-T2DM).
+                    \vspace{3pt}
+                    \item \textbf{Comparison with Ismail et al. (2022):} Medication-based labeling without deduplication yielded 65,840 rows (77.5\% positive), illustrating how outcome and cohort rules alter prevalence.
+                \end{itemize}
+            \end{block}
+        \end{column}
+        \begin{column}{0.485\textwidth}
+            \begin{exampleblock}{12 Pre-Specified EHR Variables}
+                \scriptsize
+                \begin{itemize}
+                    \item \textbf{Outcome (\texttt{diabetes2}):} ICD-9-CM \texttt{250.x0}/\texttt{250.x2}, OR unspecified \texttt{250}/\texttt{250.x} + metformin, glimepiride, or glipizide.
+                    \vspace{3pt}
+                    \item \textbf{Demographics (3):} Race (6 levels incl. explicit \textit{Missing}, 2.7\%), Gender, Age (0--9 ordinal 10-yr bins).
+                    \vspace{3pt}
+                    \item \textbf{Comorbidities (8 binary from \texttt{diag\_1--3}):} Heart disease, hypertension, cholesterol, obesity, pregnancy, alcohol, uric acid, blurred vision.
+                    \vspace{3pt}
+                    \item \textbf{Structural limit:} Cross-sectional encounter data; each stay stores \emph{at most 3 diagnosis codes}.
+                \end{itemize}
+            \end{exampleblock}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+% ==============================================================================
+% SECTION 3: METHODS
+% ==============================================================================
+\section{3. Methods}
+
+\begin{frame}{Modeling and Validation Strategy}
+    \small\textit{All preprocessing, tuning, and threshold selection were strictly nested within the training set to eliminate data leakage.}
+    \vspace{4pt}
+
+    \begin{block}{Step 1: Patient-Level Split \& Leakage-Free Internal CV}
+        \scriptsize
+        Stratified 80:20 split ($n = 57,210$ train / $14,304$ untouched hold-out; seed 2026). Hyperparameter tuning, fold-level MLP scaling, and out-of-fold (OOF) Youden threshold selection performed strictly inside \textbf{5-fold stratified CV} on the original prevalence distribution.
+    \end{block}
+
+    \vspace{3pt}
+    \begin{columns}[T,onlytextwidth]
+        \begin{column}{0.485\textwidth}
+            \begin{block}{Step 2: Five Model Families (R 4.5.3)}
+                \scriptsize
+                \begin{itemize}
+                    \item \textbf{Linear:} Logistic Regression (adjusted ORs); Elastic Net (\texttt{glmnet}, tuned $\alpha \in \{0, 0.5, 1\}$)
+                    \item \textbf{Tree Ensembles:} Random Forest (\texttt{ranger}, 500 trees); XGBoost (\texttt{xgboost}, early stopping)
+                    \item \textbf{Neural Network:} Single-hidden-layer MLP (\texttt{nnet}, fold-level standardization)
+                    \item \textbf{Optimization:} All hyperparameters tuned via 5-fold CV maximizing AUROC
+                \end{itemize}
+            \end{block}
+        \end{column}
+        \begin{column}{0.485\textwidth}
+            \begin{exampleblock}{Step 3: Multi-Dimensional Audit}
+                \scriptsize
+                \begin{itemize}
+                    \item \textbf{Discrimination:} DeLong AUROC, AUPRC, Brier
+                    \item \textbf{Calibration:} $\text{logit}(P) = a + b\,\text{logit}(\hat{p})$; LOESS
+                    \item \textbf{Utility (DCA):} $\text{NB}(p_t) = \frac{\text{TP}}{N} - \frac{\text{FP}}{N}\frac{p_t}{1-p_t}$
+                    \item \textbf{Primary model:} Pre-specified by AUROC + calibration slope + exact TreeSHAP
+                \end{itemize}
+            \end{exampleblock}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+% ==============================================================================
+% SECTION 4: RESULTS
+% ==============================================================================
+\section{4. Results}
+
+\begin{frame}{Baseline Characteristics}
+    \scriptsize Table 1. Selected baseline characteristics of the study sample ($N = 71,514$).
+    \vspace{2pt}
+    \begin{table}
+        \centering
+        \renewcommand{\arraystretch}{0.90}
+        \resizebox{\textwidth}{!}{%
+        \scriptsize
+        \begin{tabular}{lcccc}
+            \toprule
+            & \multicolumn{3}{c}{Mean (SD) or $n$ (\%)} & \\
+            \cmidrule(lr){2-4}
+            Variable & Overall ($N = 71,514$) & Non-T2DM ($n = 59,462$) & T2DM ($n = 12,052$) & $p$-value \\
+            \midrule
+            Age ordinal score (0--9), mean (SD) & 6.07 (1.60) & 6.13 (1.61) & 5.74 (1.52) & $<$0.001 \\
+            \textit{Age group, $n$ (\%)} & & & & $<$0.001 \\
+            \quad 40--59 years & 19,344 (27.0) & 15,032 (25.3) & 4,312 (35.8) & \\
+            \quad $\ge$80 years & 13,489 (18.9) & 11,988 (20.2) & 1,501 (12.5) & \\
+            \textit{Gender, $n$ (\%)} & & & & 0.058 \\
+            \quad Female & 38,025 (53.2) & 31,712 (53.3) & 6,313 (52.4) & \\
+            \textit{Race, $n$ (\%)} & & & & $<$0.001 \\
+            \quad African American & 12,887 (18.0) & 10,322 (17.4) & 2,565 (21.3) & \\
+            \quad Hispanic & 1,517 (2.1) & 1,170 (2.0) & 347 (2.9) & \\
+            \textit{Coded comorbidities (Yes), $n$ (\%)} & & & & \\
+            \quad Heart disease & 21,099 (29.5) & 18,963 (31.9) & 2,136 (17.7) & $<$0.001 \\
+            \quad Hypertension & 14,487 (20.3) & 11,731 (19.7) & 2,756 (22.9) & $<$0.001 \\
+            \quad Cholesterol disorder & 1,982 (2.8) & 1,540 (2.6) & 442 (3.7) & $<$0.001 \\
+            \bottomrule
+        \end{tabular}%
+        }
+    \end{table}
+    \vspace{-6pt}
+    {\raggedright\tiny\textit{Note.} T2DM = type 2 diabetes mellitus; SD = standard deviation. $p$-values from two-sided Wilcoxon rank-sum test (ordinal age) and Pearson's chi-square tests (categorical variables). Less frequent coded comorbidities not shown: obesity (1.6\%), pregnancy (0.8\%), alcohol (0.5\%), uric acid (0.2\%), blurred vision (0.1\%).\par}
+
+    \vspace{4pt}
+    \begin{exampleblock}{Interpretive Highlights}
+        \scriptsize
+        \begin{itemize}
+            \item Large sample size renders minor absolute differences statistically significant; interpretation focuses on effect magnitude.
+            \item \emph{Paradoxical baseline signal:} Coded heart disease is nearly half as frequent in T2DM encounters, motivating our interpretability audit (Objective 2).
+        \end{itemize}
+    \end{exampleblock}
+\end{frame}
+
+\begin{frame}{Model Discrimination (Objective 1)}
+    \begin{columns}[c]
+        \begin{column}{0.47\textwidth}
+            \centering
+            \includegraphics[width=\linewidth]{Fig1A_ROC.pdf}\\[-2pt]
+            \tiny Figure 1. Hold-out ROC curves ($n = 14,304$).
+        \end{column}
+        \begin{column}{0.52\textwidth}
+            \scriptsize Table 2. Hold-out performance ($n = 14,304$).
+            \vspace{2pt}
+            \setlength{\tabcolsep}{3pt}
+            \begin{tabular}{lcccc}
+                \toprule
+                Model & AUROC (95\% CI) & AUPRC & Brier & Slope \\
+                \midrule
+                LR & 0.621 (.609--.632) & 0.228 & .1370 & 1.006 \\
+                ENet* & 0.621 (.609--.633) & 0.224 & .1370 & 1.160 \\
+                RF & 0.632 (.620--.644) & 0.251 & .1358 & 1.123 \\
+                XGB & 0.631 (.619--.643) & 0.248 & .1359 & 0.958 \\
+                MLP & 0.631 (.619--.643) & 0.250 & .1358 & 0.929 \\
+                \bottomrule
+            \end{tabular}
+            \par\vspace{2pt}\tiny\textit{Note.} *ENet selected $\alpha = 1.0$ (LASSO). CI = DeLong 95\% CI.
+
+            \vspace{6pt}
+            \begin{block}{Main Findings}
+                \scriptsize
+                \begin{itemize}
+                    \item Nonlinear models gain \example{+0.010--0.011 AUROC} vs. LR ($p < 0.001$, DeLong) --- statistically significant, \emph{clinically small}.
+                    \item Discrimination plateaus near \textbf{0.63}, confirming a feature ceiling without HbA1c/glucose \scriptsize{(Christodoulou et al., 2019)}.
+                \end{itemize}
+            \end{block}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{Model Calibration (Objective 1)}
+    \begin{columns}[c]
+        \begin{column}{0.52\textwidth}
+            \centering
+            \includegraphics[width=0.96\linewidth]{Fig1B_Calibration.pdf}\\[-2pt]
+            \tiny Figure 2. LOESS calibration curves and XGBoost deciles.
+        \end{column}
+        \begin{column}{0.46\textwidth}
+            \begin{block}{How to Read This Plot}
+                \scriptsize
+                \begin{itemize}
+                    \item \textbf{45$^\circ$ dashed line:} perfect agreement between predicted risk and observed T2DM rate.
+                    \item \textbf{Sparse upper tail ($>0.25$):} LR and ENet LOESS curves bend downward, reflecting upper-tail overestimation where few patients lie.
+                    \item \textbf{Why decile dots \& 95\% CIs only for XGBoost?} Plotting all 5 models' deciles causes heavy overlap; overlaying XGBoost verifies its empirical accuracy (\example{Int 0.004, Slope 0.958}) while 5 LOESS curves allow clean cross-model comparison.
+                \end{itemize}
+            \end{block}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{Clinical Utility and Model Selection (Objective 1)}
+    \begin{columns}[c]
+        \begin{column}{0.54\textwidth}
+            \centering
+            \includegraphics[width=0.98\linewidth]{Fig1C_DCA.pdf}\\[-2pt]
+            \tiny Figure 3. Hold-out decision curve analysis ($n = 14,304$).
+        \end{column}
+        \begin{column}{0.44\textwidth}
+            \begin{block}{Decision Curve Readout}
+                \scriptsize
+                \begin{itemize}
+                    \item Evaluates Net Benefit against \textit{Treat all} and \textit{Treat none} across clinical risk thresholds.
+                    \item All models provide modest positive Net Benefit across \example{0.10--0.25} thresholds, converging to zero above 0.25.
+                \end{itemize}
+            \end{block}
+            \vspace{4pt}
+            \begin{exampleblock}{Primary Model Selection}
+                \scriptsize
+                Although RF achieved slightly higher point AUROC (0.632), \textbf{XGBoost} met our pre-specified criteria: top-tier AUROC (0.631), balanced calibration slope (0.958 vs. RF 1.123), and exact TreeSHAP.
+            \end{exampleblock}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{Feature Attribution (Objective 2)}
+    \centering
+    \includegraphics[height=0.53\textheight]{Figure2_Interpretability_OR_SHAP.png}\\[-2pt]
+    \tiny Figure 4. (A) Multivariable LR adjusted ORs (Wald 95\% CI, train $n = 57,210$); (B) XGBoost TreeSHAP (2,500 plotted; mean $|\text{SHAP}|$ across $n = 14,304$).
+
+    \vspace{4pt}
+    \begin{columns}[T]
+        \begin{column}{0.49\textwidth}
+            \begin{block}{Cross-Model Concordance}
+                \scriptsize
+                LR and XGBoost agree on direction: \textbf{Heart disease} (OR 0.49, $|\text{SHAP}|$ 0.290) and \textbf{Age} (OR 0.88, 0.263) dominate global predictions.
+            \end{block}
+        \end{column}
+        \begin{column}{0.49\textwidth}
+            \begin{exampleblock}{Individual vs. Population Contribution}
+                \scriptsize
+                Rare conditions (\textbf{Alcohol} OR 0.29, \textbf{Pregnancy} OR 0.33) produce large individual shifts but modest cohort-wide mean $|\text{SHAP}|$ (0.011--0.013).
+            \end{exampleblock}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{Demographic Fairness Audit (Objective 3)}
+    \begin{columns}[c]
+        \begin{column}{0.66\textwidth}
+            \centering
+            \includegraphics[width=\linewidth]{Fig3A_Subgroup_Calibration.pdf}\\[-2pt]
+            \includegraphics[width=\linewidth]{Fig3B_Subgroup_AUROC.pdf}\\[-3pt]
+            \tiny Figure 5. XGBoost subgroup calibration and DeLong AUROC ($n = 14,304$).
+        \end{column}
+        \begin{column}{0.33\textwidth}
+            \begin{exampleblock}{Calibration}
+                \scriptsize
+                Mean predicted risks closely track observed T2DM prevalence across sex, age, and major racial strata.
+            \end{exampleblock}
+            \vspace{3pt}
+            \begin{alertblock}{Subgroup Gaps}
+                \scriptsize
+                \begin{itemize}
+                    \item \textbf{Age 40--59:} lowest AUROC (\emph{0.581}).
+                    \item \textbf{Age $\ge$80:} single threshold (0.171) drops sensitivity to \emph{0.115} (spec. 0.937).
+                    \item \textbf{Asian ($n=88$):} wide 95\% CI (0.545--0.830).
+                \end{itemize}
+            \end{alertblock}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+% ==============================================================================
+% SECTION 5: DISCUSSION & CONCLUSION
+% ==============================================================================
+\section{5. Discussion \& Conclusion}
+
+\begin{frame}{Reasons for Inverse Comorbidity Associations}
+    \small\textit{Cross-model interpretability indicates that inverse associations for heart disease, pregnancy, and alcohol likely reflect structural EHR mechanisms rather than biological protection.}
+    \vspace{6pt}
+
+    \begin{columns}[T]
+        \begin{column}{0.48\textwidth}
+            \begin{alertblock}{1. Diagnosis-Slot Competition}
+                \scriptsize
+                \begin{itemize}
+                    \item Each stay records \emph{at most 3 ICD-9-CM codes} (\texttt{diag\_1--3}).
+                    \item Acute cardiac, obstetric, or alcohol admissions occupy coding slots.
+                    \item Explicit T2DM subcodes (\texttt{250.x0/x2}) may be displaced into the unspecified-diabetes group.
+                \end{itemize}
+            \end{alertblock}
+        \end{column}
+        \begin{column}{0.48\textwidth}
+            \begin{block}{2. Medication-Dependent Outcome}
+                \scriptsize
+                \begin{itemize}
+                    \item Outcome Rule 2 relies on inpatient \textbf{metformin, glimepiride, or glipizide}.
+                    \item Oral agents are commonly \emph{contraindicated or avoided} in heart failure (ICD-9 428), alcohol liver disease (571.x), and pregnancy (insulin preferred).
+                \end{itemize}
+            \end{block}
+        \end{column}
+    \end{columns}
+
+    \vspace{6pt}
+    \begin{exampleblock}{Sensitivity Robustness (Supporting Audit)}
+        \scriptsize
+        \textbf{1:1 RUS} left AUROC unchanged (0.631) but severely damaged calibration (Int $-1.594$, negative DCA $>17\%$); OOF recalibration restored it \textit{(Backup S1)}. \textbf{Complete-case race} ($n=13,956$) confirmed AUROC = 0.632.
+    \end{exampleblock}
+\end{frame}
+
+\begin{frame}{Limitations and Future Work}
+    \begin{columns}[T]
+        \begin{column}{0.49\textwidth}
+            \begin{alertblock}{Key Limitations \& Trade-Offs}
+                \scriptsize
+                \begin{itemize}
+                    \item \textbf{Scalability vs. granularity:} 11 coarse administrative codes enable broad coverage but omit HbA1c, glucose, and BMI, capping AUROC at $\sim$0.63.
+                    \item \textbf{Global vs. subgroup thresholds:} A single OOF threshold balances overall performance but trades away sensitivity (0.115) in adults aged $\ge$80.
+                    \item \textbf{Cross-sectional coding overlap:} Same-encounter diagnosis codes preclude causal inference and lack lab gold-standard verification.
+                    \item \textbf{Temporal \& validation scope:} Single internal 80:20 split on 1999--2008 ICD-9 data; exploratory subgroup tests unadjusted for multiplicity.
+                \end{itemize}
+            \end{alertblock}
+        \end{column}
+        \begin{column}{0.49\textwidth}
+            \begin{exampleblock}{Targeted Future Directions}
+                \scriptsize
+                \begin{itemize}
+                    \item \textbf{Integrate longitudinal biomarkers:} incorporate HbA1c, fasting plasma glucose, BMI, and outpatient medication trajectories.
+                    \vspace{4pt}
+                    \item \textbf{Subgroup-aware operating points:} evaluate age-stratified thresholds or report continuous calibrated probabilities instead of hard cutoffs.
+                    \vspace{4pt}
+                    \item \textbf{External contemporary validation:} validate and recalibrate on modern multi-center ICD-10-CM cohorts (including SGLT2/GLP-1 eras).
+                \end{itemize}
+            \end{exampleblock}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{Conclusion}
+    \small\textit{Evaluating beyond discrimination is essential for trustworthy clinical AI in administrative EHRs.}
+    \vspace{6pt}
+
+    \begin{block}{Summary Mapped to Study Objectives}
+        \small
+        \begin{itemize}
+            \item \textbf{Objective 1 (Performance):} Nonlinear models achieved statistically significant but clinically negligible gains (+0.01 AUROC) over LR; \example{feature granularity governs performance}.
+            \vspace{4pt}
+            \item \textbf{Objective 2 (Interpretability):} Combining LR ORs with XGBoost TreeSHAP uncovered plausible \example{diagnosis-slot competition and medication-dependent outcome biases}.
+            \vspace{4pt}
+            \item \textbf{Objective 3 (Fairness \& Robustness):} Subgroup calibration was strong, but age-dependent threshold trade-offs and uncalibrated resampling harms require explicit auditing before clinical translation.
+        \end{itemize}
+    \end{block}
+
+    \vspace{8pt}
+    \centering\scriptsize\textbf{Reproducible Code \& Figures:} \url{https://github.com/Erix9601/APH318-Final-Project}
+\end{frame}
+
+% ==============================================================================
+% THANK YOU & Q&A
+% ==============================================================================
+\begin{frame}[plain]
+    \centering
+    \vspace{1.2cm}
+    {\Huge\textbf{\example{Thank You!}}}\\[12pt]
+    {\Large Questions \& Discussion}\\[18pt]
+    \small Shengyao Ma (2256765) \quad|\quad APH318 AI in Healthcare\\[6pt]
+    \scriptsize\url{https://github.com/Erix9601/APH318-Final-Project}
+\end{frame}
+
+% ==============================================================================
+% BACKUP SLIDES FOR Q&A
+% ==============================================================================
+\appendix
+
+\begin{frame}[noframenumbering]{Backup S1: Class Imbalance \& Recalibration Audit}
+    \centering
+    \includegraphics[width=0.90\linewidth]{FigureS1_Imbalance_Recalibration_Audit.pdf}\\[-2pt]
+    \tiny Figure S1. Calibration and DCA impact of 1:1 random undersampling (RUS) and OOF logistic recalibration (XGBoost).
+    \vspace{2pt}
+    \begin{table}
+        \centering\scriptsize
+        \begin{tabular}{lccccccc}
+            \toprule
+            Strategy & AUROC & Brier & Cal. Int. & Cal. Slope & Thresh. & Sens. & Spec. \\
+            \midrule
+            Original (Uncorrected) & 0.631 & 0.1359 & 0.004 & 0.958 & 0.171 & 0.606 & 0.592 \\
+            Downsampled (1:1 RUS) & 0.631 & \emph{0.2369} & \emph{$-1.594$} & 0.957 & 0.500 & 0.611 & 0.585 \\
+            RUS + OOF Recalibrated & 0.631 & 0.1359 & 0.008 & 1.014 & 0.182 & 0.594 & 0.607 \\
+            \bottomrule
+        \end{tabular}
+    \end{table}
+\end{frame}
+
+\begin{frame}[noframenumbering]{Backup S2: DeLong Tests \& CV Hyperparameters}
+    \begin{block}{Pairwise DeLong Tests vs. Logistic Regression ($n = 14,304$)}
+        \centering\scriptsize
+        \begin{tabular}{lccc}
+            \toprule
+            Comparison & $\Delta$AUROC & $Z$-statistic & $p$-value \\
+            \midrule
+            Elastic Net vs. Logistic Regression & $+0.0002$ & $-0.157$ & 0.8751 \\
+            Random Forest vs. Logistic Regression & $+0.0113$ & $-4.457$ & $<$0.001 \\
+            XGBoost vs. Logistic Regression & $+0.0103$ & $-3.579$ & $<$0.001 \\
+            MLP vs. Logistic Regression & $+0.0104$ & $-3.410$ & $<$0.001 \\
+            \bottomrule
+        \end{tabular}
+    \end{block}
+    \vspace{4pt}
+    \begin{exampleblock}{Optimal Hyperparameters Selected via 5-Fold Stratified CV}
+        \centering\scriptsize
+        \begin{tabular}{ll}
+            \toprule
+            Model & Selected Hyperparameters \\
+            \midrule
+            Elastic Net & $\alpha = 1.0$ (LASSO), $\lambda = 0.00320$ \\
+            Random Forest & \texttt{num.trees = 500}, \texttt{mtry = 3}, \texttt{min.node.size = 50} \\
+            XGBoost & \texttt{nrounds = 186}, \texttt{max\_depth = 3}, $\eta = 0.10$, \texttt{min\_child\_weight = 10} \\
+            MLP & \texttt{hidden\_units = 5}, \texttt{weight\_decay = 0.10} (fold-level scaling) \\
+            \bottomrule
+        \end{tabular}
+    \end{exampleblock}
+\end{frame}
+
+\end{document}

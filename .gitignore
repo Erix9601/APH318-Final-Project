@@ -2,11 +2,13 @@
 diabetic_data.csv
 IDS_mapping.csv
 
-# Course instructions & copyrighted reference PDFs
+# Course instructions, marking forms & copyrighted reference PDFs
+*.docx
 *.pdf
 !outputs/figures/*.pdf
 !outputs/figures/panels/*.pdf
 reference/
+presentation/Speaker_Notes_and_QA_Guide.md
 
 # R Markdown cache, rendered HTML, and temporary files
 *_cache/
