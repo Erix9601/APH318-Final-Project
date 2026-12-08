@@ -16,7 +16,7 @@
 % ==============================================================================
 % PRESENTATION METADATA (Aligned with Manuscript Title)
 % ==============================================================================
-\title[APH318 Final Project]{\large\textbf{Development, Calibration, Interpretability, and Fairness Audit of Machine Learning Models for Type 2 Diabetes Classification in Inpatient Electronic Health Records}}
+\title[APH318 Final Project]{\large\textbf{Machine Learning for Type 2 Diabetes Classification in Inpatient Electronic Health Records: Development, Calibration, Interpretability, and Fairness Audit}}
 \subtitle{APH318 Final Project Oral Presentation}
 \author[Shengyao Ma (2256765)]{Shengyao Ma (2256765)}
 \institute[XJTLU]{
@@ -36,41 +36,52 @@
 \end{frame}
 
 % ==============================================================================
+% SLIDE 2: OUTLINE
+% ==============================================================================
+\begin{frame}{Outline}
+    \vfill
+    \hspace{0.8cm}
+    \begin{minipage}{0.85\textwidth}
+        \large
+        \tableofcontents
+    \end{minipage}
+    \vfill
+\end{frame}
+
+% ==============================================================================
 % SECTION 1: INTRODUCTION
 % ==============================================================================
-\section{1. Introduction}
+\section{Introduction}
 
 \begin{frame}{Clinical Background}
-    \small\textit{Routine inpatient EHRs offer scalable phenotyping, yet incomplete coding and sparse laboratory testing hinder T2DM identification.}
-    \vspace{8pt}
-    \begin{block}{Epidemiological Burden \& Inpatient EHR Context}
+    \footnotesize\textit{Hospital electronic health records (EHRs) enable scalable phenotyping, yet incomplete coding and sparse lab testing hinder type 2 diabetes mellitus (T2DM) classification.}
+    \vspace{6pt}
+    \begin{block}{From Global Burden to Inpatient EHR Phenotyping}
         \small
         \begin{itemize}
-            \item \example{589 million adults (11.11\%)} lived with diabetes in 2024; projected to reach \example{853 million (12.96\%)} by 2050 \scriptsize{(IDF Atlas, Genitsaridi et al., 2026)}.
-            \vspace{4pt}
-            \item \small Type 2 diabetes mellitus (T2DM) accounts for the overwhelming majority of cases and drives substantial inpatient costs \scriptsize{(Ravaut et al., 2021)}.
-            \vspace{4pt}
-            \item \small Structured EHRs enable retrospective phenotyping, registry building, and flagging under-coded T2DM admissions \scriptsize{(Zheng et al., 2017)}.
-            \vspace{4pt}
-            \item \small However, inpatient glycemic testing is infrequent: HbA1c was measured in only \emph{18.4\%} of diabetic admissions \scriptsize{(Strack et al., 2014)}.
+            \item \textbf{Global burden:} \example{589 million adults (11.11\%)} lived with diabetes in 2024, projected to reach \example{853 million (12.96\%)} by 2050, predominantly T2DM \scriptsize\citep{genitsaridi11thEditionIDF2026}.
+            \vspace{5pt}
+            \item \small \textbf{Hospital opportunity:} T2DM accounts for major inpatient utilization and costs \scriptsize\citep{ravautDevelopmentValidationMachine2021a}\small; structured EHRs support retrospective phenotyping, registry construction, and flagging under-coded admissions \scriptsize\citep{zhengMachineLearningbasedFramework2017a}.
+            \vspace{5pt}
+            \item \small \textbf{Clinical challenge:} Routine inpatient records often lack glycemic lab confirmation --- glycated hemoglobin (HbA1c) was measured in only \emph{18.4\%} of diabetic admissions \scriptsize\citep{strackImpactHbA1cMeasurement2014a}\small, forcing reliance on coarse administrative codes.
         \end{itemize}
     \end{block}
 \end{frame}
 
-\begin{frame}{Research Gap and Objectives}
-    \begin{alertblock}{Methodological Gap in Clinical ML}
+\begin{frame}{Prior Evidence, Research Gap, and Objectives}
+    \begin{alertblock}{Prior Evidence and Research Gap}
         \small
         \begin{itemize}
-            \item Systematic review of 71 clinical ML studies \scriptsize{(Christodoulou et al., 2019)}\small: \emph{0.00} AUC gain over logistic regression (LR) in low-bias comparisons; \emph{68\%} had validation bias; \emph{79\%} omitted calibration.
-            \item Routine EHR benchmarks often overlook patient-level leakage, resampling miscalibration \scriptsize{(Van Den Goorbergh et al., 2022)}\small, and subgroup fairness \scriptsize{(Collins et al., 2024)}.
+            \item \textbf{Conflicting evidence:} Several EHR studies report strong performance for tree ensembles \scriptsize\citep{ismailType2Diabetes2022a,ravautDevelopmentValidationMachine2021a,yangPredictingRiskHypoglycemia2022a}\small, yet a systematic review of 71 studies found \emph{0.00} AUC gain over logistic regression (LR) in low-bias comparisons \scriptsize\citep{christodoulouSystematicReviewShows2019}.
+            \item \textbf{Evaluation gap:} In that review, \emph{68\%} had validation bias and \emph{79\%} omitted calibration; routine benchmarks also overlook patient-level leakage, resampling miscalibration \scriptsize\citep{vandengoorberghHarmClassImbalance2022a}\small, and subgroup fairness \scriptsize\citep{collinsTRIPOD+AIStatementUpdated2024a}.
         \end{itemize}
     \end{alertblock}
 
-    \vspace{6pt}
-    \begin{exampleblock}{Three Progressive Objectives}
+    \vspace{5pt}
+    \begin{exampleblock}{Three Research Objectives}
         \small
         \begin{enumerate}
-            \item \textbf{Objective 1 (Performance):} Benchmark 5 linear and nonlinear model families across discrimination, calibration, and clinical utility (DCA).
+            \item \textbf{Objective 1 (Performance):} Benchmark 5 linear and nonlinear model families across discrimination, calibration, and decision curve analysis (DCA).
             \item \textbf{Objective 2 (Interpretability):} Cross-validate feature attributions via multivariable LR odds ratios (ORs) and XGBoost TreeSHAP.
             \item \textbf{Objective 3 (Fairness \& Robustness):} Audit demographic fairness across age, sex, and race, plus resampling and missing-race sensitivity analyses.
         \end{enumerate}
@@ -80,26 +91,35 @@
 % ==============================================================================
 % SECTION 2: DATA
 % ==============================================================================
-\section{2. Data}
+\section{Data}
 
 \begin{frame}{Sample Selection and Features}
-    \small\textit{Patient-level deduplication and pre-specified ICD-9-CM phenotyping yielded 71,514 unique hospitalized diabetic patients.}
-    \vspace{6pt}
-
     \begin{columns}[T,onlytextwidth]
-        \begin{column}{0.485\textwidth}
-            \begin{block}{Data Source \& Preprocessing}
-                \scriptsize
-                \begin{itemize}
-                    \item \textbf{Source:} UCI \textit{Diabetes 130-US Hospitals (1999--2008)}, 101,766 inpatient encounters (HIPAA de-identified).
-                    \vspace{3pt}
-                    \item \textbf{Deduplication:} Retained index encounter per unique patient ($-30,248$ repeat stays, 29.72\%) and excluded 4 invalid records $\rightarrow$ \example{$N = 71,514$} (16.85\% T2DM; 83.15\% non-T2DM).
-                    \vspace{3pt}
-                    \item \textbf{Comparison with Ismail et al. (2022):} Medication-based labeling without deduplication yielded 65,840 rows (77.5\% positive), illustrating how outcome and cohort rules alter prevalence.
-                \end{itemize}
-            \end{block}
+        \begin{column}{0.50\textwidth}
+            \centering
+            \resizebox{\linewidth}{!}{%
+            \begin{tikzpicture}[
+                b/.style={rectangle, rounded corners=2pt, draw=navy_theme, fill=blue!5, text width=6.1cm, align=center, font=\scriptsize, inner sep=4.5pt},
+                e/.style={rectangle, rounded corners=2pt, draw=red!75!black, fill=red!6, text width=3.9cm, align=left, font=\tiny, inner sep=3.5pt},
+                ar/.style={-{Stealth[length=1.8mm]}, thick, draw=navy_theme}
+            ]
+                \node[b] (raw) {UCI Diabetes 130-US Hospitals (1999--2008)\\101,766 inpatient encounters (HIPAA de-identified)};
+                \node[b, below=1.15cm of raw] (dedup) {Unique Patients (First Encounter Retained)\\\textit{n} = 71,518};
+                \coordinate (m1) at ($(raw.south)!0.5!(dedup.north)$);
+                \node[e, right=0.5cm of m1] (ex1) {Excluded: 30,248 (29.72\%)\\Repeat hospitalizations};
+
+                \node[b, below=1.2cm of dedup, text width=6.5cm] (final) {Final Sample (\textit{N} = 71,514)\\\mbox{T2DM: 12,052 (16.85\%)\;\textbar\;Non-T2DM: 59,462 (83.15\%)}};
+                \coordinate (m2) at ($(dedup.south)!0.5!(final.north)$);
+                \node[e, right=0.5cm of m2] (ex2) {Excluded (\textit{n} = 4):\\Invalid gender (3); all diag missing (1)};
+
+                \draw[ar] (raw) -- (dedup); \draw[ar] (m1) -- (ex1);
+                \draw[ar] (dedup) -- (final); \draw[ar] (m2) -- (ex2);
+            \end{tikzpicture}
+            }
+            \par\vspace{7pt}
+            {\raggedright\scriptsize\textbf{Methodological note:} Compared with prior medication-only labeling without deduplication \citep{ismailType2Diabetes2022a}, this workflow retains unique first encounters and applies a combined ICD-9-CM and oral-medication T2DM definition.\par}
         \end{column}
-        \begin{column}{0.485\textwidth}
+        \begin{column}{0.47\textwidth}
             \begin{exampleblock}{12 Pre-Specified EHR Variables}
                 \scriptsize
                 \begin{itemize}
@@ -119,15 +139,15 @@
 % ==============================================================================
 % SECTION 3: METHODS
 % ==============================================================================
-\section{3. Methods}
+\section{Methods}
 
 \begin{frame}{Modeling and Validation Strategy}
     \small\textit{All preprocessing, tuning, and threshold selection were strictly nested within the training set to eliminate data leakage.}
     \vspace{4pt}
 
-    \begin{block}{Step 1: Patient-Level Split \& Leakage-Free Internal CV}
+    \begin{block}{Step 1: Patient-Level Split \& 5-Fold Cross-Validation}
         \scriptsize
-        Stratified 80:20 split ($n = 57,210$ train / $14,304$ untouched hold-out; seed 2026). Hyperparameter tuning, fold-level MLP scaling, and out-of-fold (OOF) Youden threshold selection performed strictly inside \textbf{5-fold stratified CV} on the original prevalence distribution.
+        Stratified 80:20 split ($n = 57,210$ train / $14,304$ untouched hold-out; seed 2026). Hyperparameter tuning, fold-level MLP scaling, and out-of-fold (OOF) Youden threshold selection performed strictly inside \textbf{5-fold stratified cross-validation (CV)} on the original prevalence distribution.
     \end{block}
 
     \vspace{3pt}
@@ -160,7 +180,7 @@
 % ==============================================================================
 % SECTION 4: RESULTS
 % ==============================================================================
-\section{4. Results}
+\section{Results}
 
 \begin{frame}{Baseline Characteristics}
     \scriptsize Table 1. Selected baseline characteristics of the study sample ($N = 71,514$).
@@ -200,8 +220,8 @@
     \begin{exampleblock}{Interpretive Highlights}
         \scriptsize
         \begin{itemize}
-            \item Large sample size renders minor absolute differences statistically significant; interpretation focuses on effect magnitude.
-            \item \emph{Paradoxical baseline signal:} Coded heart disease is nearly half as frequent in T2DM encounters, motivating our interpretability audit (Objective 2).
+            \item Large sample size renders minor differences statistically significant; interpretation focuses on effect magnitude.
+            \item T2DM encounters were younger with higher hypertension and cholesterol coding, whereas coded heart disease was markedly lower than in non-T2DM diabetic encounters (17.7\% vs. 31.9\%).
         \end{itemize}
     \end{exampleblock}
 \end{frame}
@@ -235,7 +255,7 @@
                 \scriptsize
                 \begin{itemize}
                     \item Nonlinear models gain \example{+0.010--0.011 AUROC} vs. LR ($p < 0.001$, DeLong) --- statistically significant, \emph{clinically small}.
-                    \item Discrimination plateaus near \textbf{0.63}, confirming a feature ceiling without HbA1c/glucose \scriptsize{(Christodoulou et al., 2019)}.
+                    \item Discrimination plateaus near \textbf{0.63}, confirming a feature ceiling without HbA1c/glucose \scriptsize\citep{christodoulouSystematicReviewShows2019}.
                 \end{itemize}
             \end{block}
         \end{column}
@@ -343,7 +363,7 @@
 % ==============================================================================
 % SECTION 5: DISCUSSION & CONCLUSION
 % ==============================================================================
-\section{5. Discussion \& Conclusion}
+\section{Discussion \& Conclusion}
 
 \begin{frame}{Reasons for Inverse Comorbidity Associations}
     \footnotesize\textit{Two structural EHR mechanisms may explain inverse associations for heart disease, pregnancy, and alcohol.}
@@ -423,6 +443,15 @@
 
     \vspace{8pt}
     \centering\scriptsize\textbf{Reproducible Code \& Figures:} \url{https://github.com/Erix9601/APH318-Final-Project}
+\end{frame}
+
+% ==============================================================================
+% REFERENCES (Auto-generated from references.bib via apacite + bibtex)
+% ==============================================================================
+\begin{frame}[allowframebreaks]{References}
+    \tiny
+    \bibliographystyle{apalike}
+    \bibliography{references}
 \end{frame}
 
 % ==============================================================================

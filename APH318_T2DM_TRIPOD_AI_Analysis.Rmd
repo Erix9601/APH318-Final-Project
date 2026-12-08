@@ -72,14 +72,15 @@ pal_models <- c(
   "Logistic Regression" = "#3C5488",
   "Elastic Net"         = "#00A087",
   "Random Forest"       = "#E64B35",
-  "XGBoost"             = "#F39B7F",
+  "XGBoost"             = "#D97724",
   "MLP"                 = "#8491B4"
 )
 
 pal_imbalance <- c(
-  "Original (Uncorrected)"     = "#3C5488",
-  "Downsampled (RUS)"          = "#E64B35",
-  "Downsampled + Recalibrated" = "#00A087"
+  "Original (Uncorrected)" = "#3C5488",
+  "Downsampled (1:1 RUS)"  = "#E64B35",
+  "Class Weighted (IPW)"   = "#D97724",
+  "RUS + OOF Recalibrated" = "#00A087"
 )
 
 # Clean publication-ready feature label mapping
@@ -213,11 +214,14 @@ analytic_df <- clean_df %>%
       levels = c("Female", "Male")
     ),
 
-    age_num = match(
+    age_bin = factor(
       age_clean,
-      c("[0-10)", "[10-20)", "[20-30)", "[30-40)", "[40-50)",
-        "[50-60)", "[60-70)", "[70-80)", "[80-90)", "[90-100)")
-    ) - 1L,
+      levels = c("[0-10)", "[10-20)", "[20-30)", "[30-40)", "[40-50)",
+                 "[50-60)", "[60-70)", "[70-80)", "[80-90)", "[90-100)")
+    ),
+    age_num = as.integer(age_bin) - 1L,
+    # Four clinical life-stage strata reserved strictly for Subgroup Fairness Audit
+    # (>=100 T2DM events per stratum to ensure stable DeLong 95% CIs)
     age_group = factor(
       case_when(
         age_num <= 3 ~ "<40",
@@ -243,7 +247,7 @@ analytic_df <- clean_df %>%
     diabetes2        = as.integer(t2dm_rule1 | (t2dm_diag_unspec & any_t2dm_med))
   ) %>%
   select(
-    patient_nbr, race, gender, age_num, age_group,
+    patient_nbr, race, gender, age_bin, age_num, age_group,
     alcohol, blood_pressure, cholesterol, heart_disease,
     obesity, pregnancy, uric_acid, blurred_vision, diabetes2
   )
@@ -329,7 +333,7 @@ bin_labels <- c(
 
 table1 <- bind_rows(
   age_row,
-  make_cat_rows(analytic_df, "age_group", "Age group"),
+  make_cat_rows(analytic_df, "age_bin", "Age (10-year interval)"),
   make_cat_rows(analytic_df, "gender", "Gender"),
   make_cat_rows(analytic_df, "race", "Race"),
   map2_dfr(names(bin_labels), bin_labels, ~ make_bin_row(analytic_df, .x, .y))
@@ -374,13 +378,24 @@ safe_logit <- function(p) {
 }
 
 calc_auprc <- function(y_true, p_pred) {
-  ord <- order(p_pred, decreasing = TRUE)
-  y_ord <- y_true[ord]
-  tp <- cumsum(y_ord == 1)
-  fp <- cumsum(y_ord == 0)
-  rec <- tp / sum(y_true == 1)
-  prec <- tp / (tp + fp)
-  sum(diff(c(0, rec)) * prec)
+  # Tie-invariant precision-recall area (aggregates identical predicted probabilities)
+  df_pr <- tibble(p = p_pred, y = y_true) %>%
+    group_by(p) %>%
+    summarise(pos = sum(y == 1), neg = sum(y == 0), .groups = "drop") %>%
+    arrange(desc(p)) %>%
+    mutate(
+      tp = cumsum(pos),
+      fp = cumsum(neg),
+      rec = tp / sum(pos),
+      prec = tp / (tp + fp)
+    )
+  sum(diff(c(0, df_pr$rec)) * df_pr$prec)
+}
+
+mean_fold_auc <- function(y_true, p_pred, folds) {
+  mean(vapply(sort(unique(folds)), function(k) {
+    as.numeric(pROC::auc(pROC::roc(y_true[folds == k], p_pred[folds == k], quiet = TRUE)))
+  }, numeric(1)))
 }
 
 find_youden_threshold <- function(y_true, p_pred) {
@@ -506,14 +521,14 @@ for (g in seq_len(nrow(rf_grid))) {
     va_k <- train_df[fold_id == k, ]
     rf_k <- ranger(
       pred_formula, data = tr_k, probability = TRUE,
-      num.trees = 300,
+      num.trees = 500,
       mtry = rf_grid$mtry[g],
       min.node.size = rf_grid$min.node.size[g],
       seed = 2026 + k, num.threads = max(1, parallel::detectCores() - 1)
     )
     oof_tmp[fold_id == k] <- predict(rf_k, data = va_k)$predictions[, "1"]
   }
-  rf_cv_scores[g] <- as.numeric(pROC::auc(pROC::roc(y_train, oof_tmp, quiet = TRUE)))
+  rf_cv_scores[g] <- mean_fold_auc(y_train, oof_tmp, fold_id)
   rf_oof_list[[g]] <- oof_tmp
 }
 
@@ -587,7 +602,7 @@ for (g in seq_len(nrow(xgb_grid))) {
 
   xgb_best_iter[g] <- best_it
   xgb_oof_list[[g]] <- as.numeric(pred_g)
-  xgb_cv_scores[g] <- as.numeric(pROC::auc(pROC::roc(y_train, pred_g, quiet = TRUE)))
+  xgb_cv_scores[g] <- mean_fold_auc(y_train, as.numeric(pred_g), fold_id)
 }
 
 best_xgb_idx <- which.max(xgb_cv_scores)
@@ -641,7 +656,7 @@ for (g in seq_len(nrow(mlp_grid))) {
     )
     oof_tmp[fold_id == k] <- as.numeric(predict(fit_mlp_k, newdata = sc$va, type = "raw"))
   }
-  mlp_cv_scores[g] <- as.numeric(pROC::auc(pROC::roc(y_train, oof_tmp, quiet = TRUE)))
+  mlp_cv_scores[g] <- mean_fold_auc(y_train, oof_tmp, fold_id)
   mlp_oof_list[[g]] <- oof_tmp
 }
 
@@ -671,6 +686,15 @@ knitr::kable(split_summary, caption = "Table S1. Sample Size and Outcome Events 
 knitr::kable(hp_table, caption = "Table S2. Optimal Hyperparameters Selected via 5-Fold Stratified CV")
 
 opt_thresholds <- map_dbl(oof_preds, ~ find_youden_threshold(y_train, .x))
+
+# Training 5-fold OOF performance table (basis for pre-specifying primary model prior to hold-out test)
+oof_table <- imap_dfr(oof_preds, ~ evaluate_predictions(y_train, .x, opt_thresholds[[.y]], .y))
+write.csv(oof_table, "outputs/tables/tableS1b_oof_performance.csv", row.names = FALSE)
+knitr::kable(
+  oof_table %>% select(Model, AUROC_95CI, AUPRC, Brier, Cal_Intercept, Cal_Slope, Threshold),
+  caption = "Table S2b. Training 5-Fold Out-of-Fold (OOF) Performance Used for Primary Model Selection"
+)
+
 perf_table <- imap_dfr(test_preds, ~ evaluate_predictions(y_test, .x, opt_thresholds[[.y]], .y))
 write.csv(perf_table, "outputs/tables/table3_model_performance.csv", row.names = FALSE)
 
@@ -764,7 +788,7 @@ cal_lbl <- sprintf("XGBoost\nInt: %.3f\nSlope: %.3f", xgb_row$Cal_Intercept, xgb
 
 p1b <- ggplot(cal_plot_df, aes(x = Pred, y = Obs, color = Model)) +
   geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey65", linewidth = 0.35) +
-  geom_smooth(method = "loess", se = FALSE, linewidth = 0.65, span = 0.85, show.legend = FALSE) +
+  geom_smooth(method = "loess", se = FALSE, linewidth = 0.65, span = 0.75, show.legend = FALSE) +
   geom_errorbar(
     data = xgb_cal_bins, aes(x = mean_pred, ymin = low, ymax = high),
     inherit.aes = FALSE, width = 0.008, linewidth = 0.35, colour = pal_models[["XGBoost"]]
@@ -813,7 +837,7 @@ save_pub_fig(fig1, "Figure1_Model_Performance_Triad", width_mm = 183, height_mm 
 # Export standalone panels for slides/presentations
 save_pub_fig(p1a + theme(legend.position = "bottom"),
              "panels/Fig1A_ROC", width_mm = 115, height_mm = 105)
-save_pub_fig(p1b + geom_smooth(method = "loess", se = FALSE, linewidth = 0.65, span = 0.85) +
+save_pub_fig(p1b + geom_smooth(method = "loess", se = FALSE, linewidth = 0.65, span = 0.75) +
                theme(legend.position = "bottom"),
              "panels/Fig1B_Calibration", width_mm = 115, height_mm = 105)
 save_pub_fig(p1c + geom_line(linewidth = 0.65, alpha = 0.9) +
@@ -903,8 +927,11 @@ set.seed(2026)
 idx_bee <- sample(seq_len(nrow(shap_mat)), size = min(2500L, nrow(shap_mat)))
 
 scale01 <- function(v) {
+  # Preserve exact {0, 1} coding for binary indicators so all-zero rare features render as 0 (Low/blue)
+  u <- unique(v[!is.na(v)])
+  if (all(u %in% c(0, 1))) return(as.numeric(v))
   r <- range(v, na.rm = TRUE)
-  if (diff(r) == 0) rep(0.5, length(v)) else (v - r[1]) / diff(r)
+  if (diff(r) == 0) rep(0, length(v)) else (v - r[1]) / diff(r)
 }
 
 x_scaled <- apply(X_test[idx_bee, common_cols, drop = FALSE], 2, scale01)
@@ -997,11 +1024,15 @@ eval_subgroup <- function(df, group_col, group_label) {
       }
       sens <- ifelse(ev > 0, sum(yhat == 1 & y == 1) / ev, NA_real_)
       spec <- ifelse((n - ev) > 0, sum(yhat == 0 & y == 0) / (n - ev), NA_real_)
+      obs_rate <- mean(y == 1)
+      obs_se   <- sqrt(obs_rate * (1 - obs_rate) / n)
       tibble(
         Domain = group_label,
         N = n,
         Events = ev,
-        Observed_Rate = mean(y == 1),
+        Observed_Rate = obs_rate,
+        Obs_Low = pmax(0, obs_rate - 1.96 * obs_se),
+        Obs_High = pmin(1, obs_rate + 1.96 * obs_se),
         Mean_Predicted = mean(p),
         AUROC = ci[2],
         AUROC_Low = ci[1],
@@ -1047,26 +1078,35 @@ knitr::kable(
   caption = "Table 5. Subgroup Fairness and Calibration Audit (XGBoost, Hold-Out Test Set)"
 )
 
-# Panel A: Observed vs. Mean Predicted T2DM Rate
+# Panel A: Observed (with 95% CI) vs. Mean Predicted T2DM Rate
 fair_cal_long <- fairness_df %>%
-  select(Domain, Subgroup_N, Observed_Rate, Mean_Predicted) %>%
+  select(Domain, Subgroup_N, Observed_Rate, Obs_Low, Obs_High, Mean_Predicted) %>%
   pivot_longer(cols = c(Observed_Rate, Mean_Predicted),
                names_to = "Metric", values_to = "Proportion") %>%
-  mutate(Metric = recode(Metric,
-                         Observed_Rate = "Observed prevalence",
-                         Mean_Predicted = "Mean predicted probability"))
+  mutate(
+    Metric = recode(Metric,
+                    Observed_Rate = "Observed prevalence",
+                    Mean_Predicted = "Mean predicted probability"),
+    CI_Low  = ifelse(Metric == "Observed prevalence", Obs_Low, NA_real_),
+    CI_High = ifelse(Metric == "Observed prevalence", Obs_High, NA_real_)
+  )
 
-y_max_3a <- min(1.0, max(fair_cal_long$Proportion, na.rm = TRUE) * 1.32)
+y_max_3a <- min(1.0, max(c(fair_cal_long$Proportion, fair_cal_long$CI_High), na.rm = TRUE) * 1.25)
 
 p3a <- ggplot(fair_cal_long, aes(x = Subgroup_N, y = Proportion, fill = Metric)) +
   geom_hline(yintercept = prev_test, linetype = "dotted", colour = "grey55", linewidth = 0.35) +
   geom_col(position = position_dodge(width = 0.72), width = 0.64) +
+  geom_errorbar(
+    aes(ymin = CI_Low, ymax = CI_High),
+    position = position_dodge(width = 0.72),
+    width = 0.18, linewidth = 0.35, colour = "grey20", na.rm = TRUE
+  ) +
   facet_wrap(~ Domain, scales = "free_x", nrow = 1) +
   scale_fill_manual(values = c("Observed prevalence" = "#3C5488",
                                "Mean predicted probability" = "#8491B4")) +
   scale_y_continuous(labels = scales::percent_format(accuracy = 1),
                      limits = c(0, y_max_3a), expand = expansion(mult = c(0, 0.02))) +
-  labs(title = "Subgroup calibration (Observed vs. Mean predicted)", x = NULL, y = "Proportion") +
+  labs(title = "Subgroup calibration (Observed [95% CI] vs. Mean predicted)", x = NULL, y = "Proportion") +
   theme(
     axis.text.x = element_text(angle = 30, hjust = 1, size = 6.3),
     legend.position = "bottom",
@@ -1075,14 +1115,21 @@ p3a <- ggplot(fair_cal_long, aes(x = Subgroup_N, y = Proportion, fill = Metric))
 
 # Panel B: Subgroup AUROC with 95% CI and shaded overall 95% CI band
 overall_row <- perf_table %>% filter(Model == "XGBoost")
-p3b <- ggplot(fairness_df %>% filter(!is.na(AUROC)), aes(x = Subgroup_N, y = AUROC)) +
+fairness_plot_b <- fairness_df %>%
+  filter(!is.na(AUROC)) %>%
+  mutate(
+    # Place text below lower CI when upper CI is close to overall dashed line (prevents overlap)
+    lbl_y = ifelse(AUROC_High < overall_row$AUROC & (overall_row$AUROC - AUROC_High) < 0.045,
+                   AUROC_Low - 0.028, AUROC_High + 0.022)
+  )
+p3b <- ggplot(fairness_plot_b, aes(x = Subgroup_N, y = AUROC)) +
   annotate("rect", xmin = -Inf, xmax = Inf,
            ymin = overall_row$AUROC_Low, ymax = overall_row$AUROC_High,
            fill = "#E64B35", alpha = 0.10) +
   geom_hline(yintercept = overall_row$AUROC, linetype = "dashed", colour = "#E64B35", linewidth = 0.4) +
   geom_errorbar(aes(ymin = AUROC_Low, ymax = AUROC_High), width = 0.18, linewidth = 0.45, colour = "#00A087") +
   geom_point(size = 2.0, colour = "#00A087") +
-  geom_text(aes(y = AUROC_High + 0.02, label = sprintf("%.2f", AUROC)),
+  geom_text(aes(y = lbl_y, label = sprintf("%.2f", AUROC)),
             size = 2.0, colour = "grey25") +
   facet_wrap(~ Domain, scales = "free_x", nrow = 1) +
   coord_cartesian(ylim = c(0.45, 0.92)) +
@@ -1133,25 +1180,38 @@ fit_xgb_rus <- xgb.train(
 )
 test_pred_rus <- predict(fit_xgb_rus, newdata = dtest_all)
 
+# Cost-sensitive inverse-prevalence class weighting (scale_pos_weight = n_neg / n_pos)
+spw_full <- sum(y_train == 0) / sum(y_train == 1)
+weighted_xgb_params <- c(best_xgb_params, list(scale_pos_weight = spw_full))
+set.seed(2026)
+fit_xgb_wt <- xgb.train(
+  params = weighted_xgb_params,
+  data = dtrain_all,
+  nrounds = xgb_best_iter[best_xgb_idx], verbose = 0
+)
+test_pred_wt <- predict(fit_xgb_wt, newdata = dtest_all)
+
 # Logistic recalibration fitted STRICTLY on training OOF logits
 recal_fit <- glm(y_train ~ safe_logit(oof_rus), family = binomial())
 oof_rus_recal       <- as.numeric(predict(recal_fit, type = "response"))
 test_pred_rus_recal <- plogis(coef(recal_fit)[1] + coef(recal_fit)[2] * safe_logit(test_pred_rus))
 
 imb_preds <- list(
-  "Original (Uncorrected)"     = test_preds[["XGBoost"]],
-  "Downsampled (RUS)"          = test_pred_rus,
-  "Downsampled + Recalibrated" = test_pred_rus_recal
+  "Original (Uncorrected)" = test_preds[["XGBoost"]],
+  "Downsampled (1:1 RUS)"  = test_pred_rus,
+  "Class Weighted (IPW)"   = test_pred_wt,
+  "RUS + OOF Recalibrated" = test_pred_rus_recal
 )
 imb_oofs <- list(
-  "Original (Uncorrected)"     = oof_preds[["XGBoost"]],
-  "Downsampled (RUS)"          = oof_rus,
-  "Downsampled + Recalibrated" = oof_rus_recal
+  "Original (Uncorrected)" = oof_preds[["XGBoost"]],
+  "Downsampled (1:1 RUS)"  = oof_rus,
+  "RUS + OOF Recalibrated" = oof_rus_recal
 )
 imb_th <- c(
-  "Original (Uncorrected)"     = find_youden_threshold(y_train, imb_oofs[["Original (Uncorrected)"]]),
-  "Downsampled (RUS)"          = 0.50,
-  "Downsampled + Recalibrated" = find_youden_threshold(y_train, imb_oofs[["Downsampled + Recalibrated"]])
+  "Original (Uncorrected)" = find_youden_threshold(y_train, imb_oofs[["Original (Uncorrected)"]]),
+  "Downsampled (1:1 RUS)"  = 0.50,
+  "Class Weighted (IPW)"   = 0.50,
+  "RUS + OOF Recalibrated" = find_youden_threshold(y_train, imb_oofs[["RUS + OOF Recalibrated"]])
 )
 
 imb_table <- imap_dfr(imb_preds, ~ evaluate_predictions(y_test, .x, imb_th[[.y]], .y))
@@ -1182,7 +1242,7 @@ cal_imb_bins <- imap_dfr(imb_preds, function(p, s) {
 
 ps1a <- ggplot(cal_imb_df, aes(x = Pred, y = Obs, color = Strategy)) +
   geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey65", linewidth = 0.35) +
-  geom_smooth(method = "loess", se = FALSE, linewidth = 0.75, span = 0.85, show.legend = FALSE) +
+  geom_smooth(method = "loess", se = FALSE, linewidth = 0.75, span = 0.75, show.legend = FALSE) +
   geom_point(data = cal_imb_bins, aes(x = mean_pred, y = obs_rate, color = Strategy),
              size = 1.4, shape = 21, fill = "white", stroke = 0.65, show.legend = FALSE) +
   scale_color_manual(name = NULL, values = pal_imbalance, drop = FALSE) +
@@ -1196,7 +1256,14 @@ dca_imb_df <- imap_dfr(imb_preds, ~ compute_dca(y_test, .x, .y, thresholds = dca
 dca_all_2  <- tibble(Threshold = dca_imb_th, Net_Benefit = prev_test - (1 - prev_test) * (dca_imb_th / (1 - dca_imb_th)))
 dca_none_2 <- tibble(Threshold = dca_imb_th, Net_Benefit = 0)
 
-ps1b <- ggplot(dca_imb_df, aes(x = Threshold, y = Net_Benefit, color = Strategy)) +
+ltypes_imb <- c(
+  "Original (Uncorrected)" = "solid",
+  "Downsampled (1:1 RUS)"  = "solid",
+  "Class Weighted (IPW)"   = "dotdash",
+  "RUS + OOF Recalibrated" = "dashed"
+)
+
+ps1b <- ggplot(dca_imb_df, aes(x = Threshold, y = Net_Benefit, color = Strategy, linetype = Strategy)) +
   geom_line(data = dca_all_2, aes(x = Threshold, y = Net_Benefit), inherit.aes = FALSE,
             colour = "grey50", linetype = "dotted", linewidth = 0.5) +
   geom_line(data = dca_none_2, aes(x = Threshold, y = Net_Benefit), inherit.aes = FALSE,
@@ -1207,6 +1274,7 @@ ps1b <- ggplot(dca_imb_df, aes(x = Threshold, y = Net_Benefit, color = Strategy)
   annotate("text", x = 0.17, y = -0.045, label = "Treat all",
            hjust = 1, vjust = 1, size = 2.1, colour = "grey45") +
   scale_color_manual(name = NULL, values = pal_imbalance, drop = FALSE) +
+  scale_linetype_manual(name = NULL, values = ltypes_imb, drop = FALSE) +
   coord_cartesian(xlim = c(0.05, 0.55), ylim = c(-0.08, dca_ymax)) +
   labs(title = "Decision curve impact (DCA)", x = "Risk threshold probability", y = "Net benefit") +
   theme(panel.grid.major = element_line(colour = "grey93", linewidth = 0.25))
@@ -1220,7 +1288,7 @@ print(fig_s1)
 save_pub_fig(fig_s1, "FigureS1_Imbalance_Recalibration_Audit", width_mm = 175, height_mm = 84)
 
 # Export standalone panels for slides/presentations
-save_pub_fig(ps1a + geom_smooth(method = "loess", se = FALSE, linewidth = 0.75, span = 0.85) +
+save_pub_fig(ps1a + geom_smooth(method = "loess", se = FALSE, linewidth = 0.75, span = 0.75) +
                theme(legend.position = "bottom"),
              "panels/FigS1A_Imbalance_Calibration", width_mm = 115, height_mm = 105)
 save_pub_fig(ps1b + theme(legend.position = "bottom"),

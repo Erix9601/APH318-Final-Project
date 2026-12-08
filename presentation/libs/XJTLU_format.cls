@@ -15,7 +15,7 @@
 \RequirePackage[utf8]{inputenc}
 \RequirePackage{graphicx}
 \RequirePackage{hyperref}
-\RequirePackage{microtype}
+%\RequirePackage{microtype}
 \RequirePackage[T1]{fontenc}
 \RequirePackage{helvet}
 \RequirePackage{pdfpages}
